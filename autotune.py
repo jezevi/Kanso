@@ -85,6 +85,14 @@ CANDIDATE_PROFILES: tuple[CandidateProfile, ...] = (
         },
     ),
     CandidateProfile(
+        name="ALT11 (bad_ts + seqovl=681)",
+        strategy="zapret_alt2",
+        patch={
+            "zapret_alt2": {"fake_method": "bad_ts", "seqovl": 681, "repeats": 8, "disorder": False},
+            "udp": {"quic_mode": "drop"},
+        },
+    ),
+    CandidateProfile(
         name="ALT2 (Auto-TTL-1 + seqovl=681)",
         strategy="zapret_alt2",
         patch={
@@ -306,13 +314,14 @@ def run_autotune(
             (tmp_cfg.strategy == "zapret_alt2" and tmp_cfg.alt2_fake_method == "auto_ttl")
             or (tmp_cfg.strategy in ("fake", "fake_split") and tmp_cfg.fake_method == "auto_ttl")
         )
+        tls_ch = "tcp.PayloadLength >= 9 and tcp.Payload[0] == 22 and tcp.Payload[1] == 3 and tcp.Payload[5] == 1"
         wd_filter = (
             "!loopback and ("
-            "(outbound and tcp and tcp.PayloadLength > 0 and tcp.DstPort == 443) or "
+            f"(outbound and tcp and {tls_ch} and tcp.DstPort == 443) or "
             "(inbound and tcp and tcp.Syn and tcp.Ack and tcp.SrcPort == 443)"
             ")"
             if cand_uses_autottl
-            else "!loopback and outbound and tcp and tcp.PayloadLength > 0 and tcp.DstPort == 443"
+            else f"!loopback and outbound and tcp and {tls_ch} and tcp.DstPort == 443"
         )
 
         def _probe_worker() -> None:
@@ -457,6 +466,32 @@ def update_saved_network_profile_patch(app_dir: Path, section: str, values: dict
         _write_json_atomic(prof_path, data)
     except Exception:
         pass
+
+
+def migrate_legacy_quic_profiles(app_dir: Path) -> bool:
+    """Upgrade legacy ``udp.quic_mode: 'fake'`` entries in ``network_profiles.json`` to ``'drop'``."""
+    prof_path = app_dir / "network_profiles.json"
+    if not prof_path.is_file():
+        return False
+    try:
+        data = json.loads(prof_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            return False
+        changed = False
+        for entry in data.values():
+            if not isinstance(entry, dict):
+                continue
+            patch = entry.get("patch")
+            if isinstance(patch, dict):
+                udp_sec = patch.get("udp")
+                if isinstance(udp_sec, dict) and str(udp_sec.get("quic_mode", "")).lower() == "fake":
+                    udp_sec["quic_mode"] = "drop"
+                    changed = True
+        if changed:
+            _write_json_atomic(prof_path, data)
+        return changed
+    except Exception:
+        return False
 
 
 def apply_saved_network_profile(config_path: Path) -> str | None:

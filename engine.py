@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -21,6 +22,7 @@ from autotune import (
     apply_saved_network_profile,
     download_rkn_registry,
     get_network_key,
+    migrate_legacy_quic_profiles,
     run_autotune,
     save_network_profile,
     update_saved_network_profile_patch,
@@ -294,6 +296,44 @@ def compute_domains_for_services(
     return result
 
 
+_CONFIG_SCHEMA_VERSION = 207
+_WINDIVERT_SHUTDOWN_RECV = 1
+
+
+def _shutdown_windivert_recv(win_divert: Any) -> None:
+    """Wake a blocking ``WinDivertRecv`` cleanly without CancelIoEx packet-drop races."""
+    if win_divert is None:
+        return
+    try:
+        handle = getattr(win_divert, "_handle", None)
+        if handle is not None:
+            import pydivert.windivert_dll as wd_dll
+
+            wd_dll.WinDivertShutdown(handle, _WINDIVERT_SHUTDOWN_RECV)
+    except Exception:
+        pass
+
+
+def _ensure_windows_tcp_timestamps_async() -> None:
+    """Ensure Windows RFC 1323 TCP timestamps are enabled (needed by ``bad_ts`` fooling)."""
+    if sys.platform != "win32":
+        return
+
+    def _run() -> None:
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.run(
+                ["netsh", "interface", "tcp", "set", "global", "timestamps=enabled"],
+                capture_output=True,
+                creationflags=flags,
+                timeout=3,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, name="opengate-tcp-ts", daemon=True).start()
+
+
 class BypassEngine:
     """Manages configuration persistence and background WinDivert packet processing."""
 
@@ -308,6 +348,8 @@ class BypassEngine:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
+        self._active_divert: Any = None
+        self._tcp_ts_checked = False
 
         self._ring_handler = RingLogHandler(
             maxlen=120, log_file=self.config_path.parent / "opengate.log"
@@ -430,6 +472,16 @@ class BypassEngine:
             if "ack_offset" not in fake_sec:
                 fake_sec["ack_offset"] = -66000
                 dirty = True
+        if int(raw.get("config_version", 0) or 0) < _CONFIG_SCHEMA_VERSION:
+            # One-time v2.0.7 migration: replace legacy quic_mode='fake' (which flooded UDP:443
+            # and spiked Discord ping to 5000ms) with 'drop' in config.json and saved profiles.
+            udp_sec = raw.get("udp")
+            if isinstance(udp_sec, dict) and str(udp_sec.get("quic_mode", "")).strip().lower() == "fake":
+                udp_sec["quic_mode"] = "drop"
+                dirty = True
+            migrate_legacy_quic_profiles(self.config_path.parent)
+            raw["config_version"] = _CONFIG_SCHEMA_VERSION
+            dirty = True
         if dirty:
             raw["services"] = cur
             raw["target_domains"] = compute_domains_for_services(cur, raw.get("custom_domains", []))
@@ -720,6 +772,9 @@ class BypassEngine:
                         "Нажмите «Отключить битый прокси» в OpenGate.",
                         sp["server"],
                     )
+            if is_real_divert and not self._tcp_ts_checked and core_main.is_admin_windows():
+                self._tcp_ts_checked = True
+                _ensure_windows_tcp_timestamps_async()
             autottl = AutoTTLTracker(delta=config.autottl_delta, fallback_ttl=config.fake_ttl)
             wd_filter = core_main.build_windivert_filter(config)
 
@@ -786,6 +841,7 @@ class BypassEngine:
                                         ac_stop_reason.append(
                                             f"Авто-пауза: обнаружен {ac_names}, драйвер WinDivert выгружен."
                                         )
+                                        _shutdown_windivert_recv(self._active_divert)
                                         break
 
                         bg_thread = threading.Thread(
@@ -796,6 +852,7 @@ class BypassEngine:
                         bg_thread.start()
 
                     with divert_factory(wd_filter) as win_divert:
+                        self._active_divert = win_divert
                         if is_real_divert and hasattr(win_divert, "set_param"):
                             try:
                                 import pydivert
@@ -826,9 +883,23 @@ class BypassEngine:
                                 self._logger.warning(self._last_error)
                                 break
                             try:
-                                packet = win_divert.recv(timeout=0.25)
+                                # On real WinDivert use blocking WinDivertRecv (timeout=None) to avoid
+                                # pydivert's CancelIoEx race that silently drops packets every 0.25s;
+                                # stop()/anti-cheat wakes recv() instantaneously via WinDivertShutdown.
+                                packet = (
+                                    win_divert.recv()
+                                    if is_real_divert
+                                    else win_divert.recv(timeout=0.25)
+                                )
                             except TimeoutError:
                                 continue
+                            except wd_errors:
+                                if self._stop_event.is_set() or ac_stop_reason:
+                                    if ac_stop_reason:
+                                        self._last_error = ac_stop_reason[0]
+                                        self._logger.warning(self._last_error)
+                                    break
+                                raise
 
                             try:
                                 action = core_main.handle_packet(
@@ -870,6 +941,7 @@ class BypassEngine:
                     self._last_error = err_msg
                     self._logger.error(err_msg)
                 finally:
+                    self._active_divert = None
                     bg_stop.set()
                     if bg_thread is not None and bg_thread.is_alive():
                         bg_thread.join(timeout=1.0)
@@ -897,8 +969,11 @@ class BypassEngine:
         """Signal worker stop and wait cleanly for WinDivert handle release."""
         with self._lock:
             worker = self._worker
+            active_divert = self._active_divert
             self._stop_event.set()
 
+        if self._divert_factory is None:
+            _shutdown_windivert_recv(active_divert)
         self._tg_bridge.stop()
 
         worker_cleaned = False

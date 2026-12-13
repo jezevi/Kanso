@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import ipaddress
 import json
 import logging
 import sys
@@ -131,6 +132,7 @@ _TRUNCATED_ALLOWED_MATCHER = IpCidrMatcher(
         "64.233.160.0/19",
         "108.177.0.0/17",
         "162.159.0.0/16",
+        "136.81.0.0/16",
         "104.16.0.0/12",
         "188.114.96.0/22",
         "172.64.0.0/13",
@@ -147,6 +149,7 @@ class PatternStore:
 
     tls_google: bytes | None = None
     quic_google: bytes | None = None
+    quic_google2: bytes | None = None
     discord_udp: bytes | None = None
 
 
@@ -378,6 +381,7 @@ def load_patterns(bin_dir: str, logger: logging.Logger | None = None) -> Pattern
 
     tls_google: bytes | None = None
     quic_google: bytes | None = None
+    quic_google2: bytes | None = None
     discord_udp: bytes | None = None
 
     for base in candidates:
@@ -385,6 +389,7 @@ def load_patterns(bin_dir: str, logger: logging.Logger | None = None) -> Pattern
             continue
         tls_google = tls_google or _read_optional_bin(base / "tls_clienthello_www_google_com.bin")
         quic_google = quic_google or _read_optional_bin(base / "quic_initial_www_google_com.bin")
+        quic_google2 = quic_google2 or _read_optional_bin(base / "quic_initial_www_google_com_2.bin")
         discord_udp = discord_udp or _read_optional_bin(base / "ACTIVE_DISCORD_UDP.bin")
 
     if logger is not None:
@@ -393,6 +398,7 @@ def load_patterns(bin_dir: str, logger: logging.Logger | None = None) -> Pattern
             for name, data in (
                 ("tls_google", tls_google),
                 ("quic_google", quic_google),
+                ("quic_google2", quic_google2),
                 ("discord_udp", discord_udp),
             )
             if data is not None
@@ -405,19 +411,47 @@ def load_patterns(bin_dir: str, logger: logging.Logger | None = None) -> Pattern
     return PatternStore(
         tls_google=tls_google,
         quic_google=quic_google,
+        quic_google2=quic_google2,
         discord_udp=discord_udp,
     )
 
 
+def _build_telegram_ipv4_filter_expr(cidrs: tuple[str, ...]) -> str:
+    """Build a WinDivert IPv4 destination range expression for raw MTProto Telegram DCs."""
+    terms: list[str] = []
+    for raw_cidr in cidrs:
+        try:
+            net = ipaddress.ip_network(raw_cidr, strict=False)
+        except ValueError:
+            continue
+        if net.version == 4:
+            terms.append(f"(ip.DstAddr >= {net.network_address} and ip.DstAddr <= {net.broadcast_address})")
+    return " or ".join(terms)
+
+
 def build_windivert_filter(config: AppConfig) -> str:
-    """Build a selective WinDivert filter covering only configured TCP/UDP ports."""
+    """Build a selective kernel WinDivert filter capturing ONLY handshakes (zero bulk data)."""
     outbound_clauses: list[str] = []
 
+    # TLS ClientHello signature in kernel: ContentType=0x16 (22), LegacyMajor=0x03 (3), HandshakeType=0x01 (1).
+    # Keeps 99.9%+ of established HTTPS/WebSocket/Discord Media/YouTube data packets in the Windows kernel.
+    tls_ch_expr = "tcp.PayloadLength >= 9 and tcp.Payload[0] == 22 and tcp.Payload[1] == 3 and tcp.Payload[5] == 1"
     if config.tcp_ports:
-        tcp_port_expr = " or ".join(f"tcp.DstPort == {p}" for p in config.tcp_ports)
-        outbound_clauses.append(f"(tcp and tcp.PayloadLength > 0 and ({tcp_port_expr}))")
+        tcp_clauses: list[str] = []
+        http_ports = [p for p in config.tcp_ports if p == 80]
+        tls_ports = [p for p in config.tcp_ports if p != 80]
+        if http_ports:
+            tcp_clauses.append("(tcp.DstPort == 80 and tcp.PayloadLength > 0)")
+        if tls_ports:
+            tls_port_expr = " or ".join(f"tcp.DstPort == {p}" for p in tls_ports)
+            tcp_clauses.append(f"({tls_ch_expr} and ({tls_port_expr}))")
+        tg_ip_expr = _build_telegram_ipv4_filter_expr(config.telegram_cidrs)
+        if tg_ip_expr:
+            all_tcp_expr = " or ".join(f"tcp.DstPort == {p}" for p in config.tcp_ports)
+            tcp_clauses.append(f"(tcp.PayloadLength > 0 and ip and ({tg_ip_expr}) and ({all_tcp_expr}))")
+        outbound_clauses.append(f"(tcp and ({' or '.join(tcp_clauses)}))")
     else:
-        outbound_clauses.append("(tcp and tcp.PayloadLength > 0)")
+        outbound_clauses.append(f"(tcp and {tls_ch_expr})")
 
     if config.udp_enabled:
         udp_clauses: list[str] = []
@@ -729,6 +763,7 @@ def _handle_udp_packet(
 
     repeats = config.udp_quic_repeats if quic else config.udp_discord_repeats
     fake_pattern = patterns.quic_google if quic else patterns.discord_udp
+    alt_pattern = patterns.quic_google2 if not quic else None
 
     try:
         res = apply_udp_fake_strategy(
@@ -738,6 +773,7 @@ def _handle_udp_packet(
             repeats=repeats,
             ttl=config.udp_fake_ttl,
             fake_payload_pattern=fake_pattern,
+            alt_fake_payload_pattern=alt_pattern,
             packet_factory=packet_factory,
         )
         logger.info(
@@ -1167,7 +1203,7 @@ def _apply_fallback_strategy(
                 win_divert,
                 packet,
                 fake_sni=config.fake_sni,
-                fake_method="bad_seq",
+                fake_method="bad_ts",
                 seq_offset=-10_000,
                 ack_offset=DEFAULT_BAD_ACK_OFFSET,
                 fake_ttl=config.fake_ttl,

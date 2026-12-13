@@ -278,6 +278,18 @@ def apply_fake_strategy(
     return result
 
 
+def _randomize_quic_dcid(payload: bytes) -> bytes:
+    """Randomize QUIC v1/v2 Long Header DCID bytes so repeated UDP decoys are not identical."""
+    if len(payload) < 16 or (payload[0] & 0xC0) != 0xC0:
+        return payload
+    dcid_len = payload[5]
+    if 8 <= dcid_len <= 20 and 6 + dcid_len <= len(payload):
+        buf = bytearray(payload)
+        buf[6 : 6 + dcid_len] = os.urandom(dcid_len)
+        return bytes(buf)
+    return payload
+
+
 def apply_udp_fake_strategy(
     win_divert: Any,
     packet: Any,
@@ -286,6 +298,7 @@ def apply_udp_fake_strategy(
     repeats: int,
     ttl: int | None = None,
     fake_payload_pattern: bytes | None = None,
+    alt_fake_payload_pattern: bytes | None = None,
     packet_factory: Callable[..., Any] | None = None,
 ) -> UdpFakeResult:
     """Send ``repeats`` decoy UDP packets (QUIC Initial or STUN/Discord) then the real packet."""
@@ -295,16 +308,24 @@ def apply_udp_fake_strategy(
     last_fake_len = 0
 
     for idx in range(repeat_count):
-        if fake_payload_pattern is not None:
-            fake_payload = fake_payload_pattern
+        use_alt = (
+            alt_fake_payload_pattern is not None
+            and repeat_count >= 3
+            and idx >= repeat_count - 2
+        )
+        if use_alt:
+            base_payload = alt_fake_payload_pattern
+        elif fake_payload_pattern is not None:
+            base_payload = fake_payload_pattern
         else:
-            fake_payload = build_fake_quic_initial() if kind == "quic" else build_fake_discord_udp()
+            base_payload = build_fake_quic_initial() if kind == "quic" else build_fake_discord_udp()
+        fake_payload = _randomize_quic_dcid(base_payload)
         last_fake_len = len(fake_payload)
         fake_pkt = build_udp_packet(
             packet,
             layout,
             fake_payload,
-            ip_id_delta=idx,
+            ip_id_delta=idx + 1,
             ttl=ttl,
             packet_factory=packet_factory,
         )

@@ -1939,6 +1939,70 @@ class MainFlowTests(unittest.TestCase):
             self.assertIs(b_worker._connect_ws(2, is_media=False), sentinel)
         self.assertEqual(calls, ["fast.workers.dev"])
 
+    def test_v207_kernel_tls_filter_udp_dcid_mixing_and_quic_migration(self) -> None:
+        import pydivert
+
+        # 1) Kernel WinDivert filter restricts TLS ports to ClientHello only (zero bulk HTTPS in Python)
+        cfg = app_main.load_config(PROJECT_ROOT / "config.json")
+        wd_filter = app_main.build_windivert_filter(cfg)
+        self.assertIn(
+            "tcp.PayloadLength >= 9 and tcp.Payload[0] == 22 and tcp.Payload[1] == 3 and tcp.Payload[5] == 1",
+            wd_filter,
+        )
+        ok, pos, msg = pydivert.WinDivert.check_filter(wd_filter)
+        self.assertTrue(ok, f"Invalid WinDivert filter at {pos}: {msg}")
+
+        # 2) Discord UDP fakes randomize QUIC DCID, mix alt pattern, and never collide IP ID with real pkt
+        wd = MockWinDivert()
+        real_pkt = build_ipv4_udp_packet(
+            b"\x00\x01\x00\x46" + b"\x00" * 70, dst_port=19319
+        )
+        orig_ip_id = int.from_bytes(real_pkt.raw[4:6], "big")
+        p1 = build_fake_quic_initial(1200)
+        p2 = build_fake_quic_initial(1250)
+        app_main.apply_udp_fake_strategy(
+            wd,
+            real_pkt,
+            kind="discord_udp",
+            repeats=6,
+            fake_payload_pattern=p1,
+            alt_fake_payload_pattern=p2,
+            packet_factory=FakePacket,
+        )
+        self.assertEqual(len(wd.sent), 7)
+        fake_sizes = [len(p.payload) for p, _ in wd.sent[:6]]
+        self.assertEqual(fake_sizes, [1200, 1200, 1200, 1200, 1250, 1250])
+        # Fake #0 IP ID must differ from original packet IP ID
+        fake0_ip_id = int.from_bytes(wd.sent[0][0].raw[4:6], "big")
+        self.assertEqual(fake0_ip_id, (orig_ip_id + 1) & 0xFFFF)
+        # Randomized DCIDs differ across fakes
+        self.assertNotEqual(bytes(wd.sent[0][0].payload[:16]), bytes(wd.sent[1][0].payload[:16]))
+
+        # 3) Legacy config.json + network_profiles.json with quic_mode='fake' auto-migrate once to 'drop'
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_cfg = Path(tmpdir) / "config.json"
+            raw = json.loads((PROJECT_ROOT / "config.json").read_text(encoding="utf-8-sig"))
+            raw["udp"]["quic_mode"] = "fake"
+            raw.pop("config_version", None)
+            tmp_cfg.write_text(json.dumps(raw), encoding="utf-8")
+            with patch.object(app_autotune, "get_network_key", return_value="gw:legacy"):
+                app_autotune.save_network_profile(
+                    Path(tmpdir),
+                    app_autotune.CandidateProfile(
+                        name="ALT2",
+                        strategy="zapret_alt2",
+                        patch={"udp": {"quic_mode": "fake"}},
+                    ),
+                )
+                eng = app_engine.BypassEngine(tmp_cfg, divert_factory=lambda *_: MockWinDivert())
+                self.assertTrue(eng.get_state()["quic_drop"])
+                prof_after = json.loads((Path(tmpdir) / "network_profiles.json").read_text(encoding="utf-8"))
+                self.assertEqual(prof_after["gw:legacy"]["patch"]["udp"]["quic_mode"], "drop")
+                # Explicit user toggle back to fake is respected after migration
+                eng.update_settings(quic_drop=False)
+                eng2 = app_engine.BypassEngine(tmp_cfg, divert_factory=lambda *_: MockWinDivert())
+                self.assertFalse(eng2.get_state()["quic_drop"])
+
 
 if __name__ == "__main__":
     unittest.main()
