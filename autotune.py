@@ -57,6 +57,14 @@ CANDIDATE_PROFILES: tuple[CandidateProfile, ...] = (
         },
     ),
     CandidateProfile(
+        name="ALT11 (bad_ts + seqovl=681)",
+        strategy="zapret_alt2",
+        patch={
+            "zapret_alt2": {"fake_method": "bad_ts", "seqovl": 681, "repeats": 8, "disorder": False},
+            "udp": {"quic_mode": "drop"},
+        },
+    ),
+    CandidateProfile(
         name="MultiSplit Disorder (совместим с любым роутером)",
         strategy="multisplit",
         patch={
@@ -81,14 +89,6 @@ CANDIDATE_PROFILES: tuple[CandidateProfile, ...] = (
             "autottl_delta": 1,
             "fake": {"fake_sni": "www.google.com", "fake_method": "auto_ttl", "repeats": 6, "ack_offset": -66000},
             "split": {"split_offset_in_sni": 1, "disorder": True, "multisplit": True},
-            "udp": {"quic_mode": "drop"},
-        },
-    ),
-    CandidateProfile(
-        name="ALT11 (bad_ts + seqovl=681)",
-        strategy="zapret_alt2",
-        patch={
-            "zapret_alt2": {"fake_method": "bad_ts", "seqovl": 681, "repeats": 8, "disorder": False},
             "udp": {"quic_mode": "drop"},
         },
     ),
@@ -249,8 +249,14 @@ def default_tls_probe(host: str, port: int = 443, timeout: float = 2.2) -> tuple
         try:
             sock.settimeout(timeout)
             sock.connect((ip, port))
-            with ctx.wrap_socket(sock, server_hostname=host):
-                return True, (time.perf_counter() - start) * 1000.0
+            with ctx.wrap_socket(sock, server_hostname=host) as tls_sock:
+                tls_sock.settimeout(timeout)
+                tls_sock.sendall(
+                    f"HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii")
+                )
+                resp = tls_sock.recv(128)
+                if resp and resp.startswith(b"HTTP/"):
+                    return True, (time.perf_counter() - start) * 1000.0
         except OSError:
             try:
                 sock.close()
@@ -259,6 +265,17 @@ def default_tls_probe(host: str, port: int = 443, timeout: float = 2.2) -> tuple
             continue
 
     return False, (time.perf_counter() - start) * 1000.0
+
+
+def _shutdown_probe_wd(wd: Any) -> None:
+    try:
+        import pydivert.windivert_dll as wd_dll
+
+        handle = getattr(wd, "_handle", None)
+        if handle is not None:
+            wd_dll.WinDivertShutdown(handle, 1)
+    except Exception:
+        pass
 
 
 def _apply_candidate_to_raw(raw_cfg: dict[str, Any], candidate: CandidateProfile) -> dict[str, Any]:
@@ -282,9 +299,12 @@ def run_autotune(
     probe_fn: Callable[[str, int, float], tuple[bool, float]] | None = None,
     divert_factory: Callable[[str], Any] | None = None,
     logger: logging.Logger | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> AutoTuneResult:
     """Test candidate profiles against live targets and save the best working one."""
     probe = probe_fn or default_tls_probe
+    use_real_wd = divert_factory is None
     raw_base = json.loads(config_path.read_text(encoding="utf-8-sig"))
     probe_domains = list(dict.fromkeys([*raw_base.get("target_domains", []), *probe_hosts]))
 
@@ -293,8 +313,28 @@ def run_autotune(
     best_failed: tuple[str, ...] = probe_hosts
     best_ms = 10**9
     details: list[str] = []
+    total_candidates = len(CANDIDATE_PROFILES)
 
-    for candidate in CANDIDATE_PROFILES:
+    def should_stop() -> bool:
+        if cancelled and cancelled():
+            return True
+        if use_real_wd and raw_base.get("auto_pause_anticheat", True):
+            from anticheat import detect_active_anticheats
+            return bool(detect_active_anticheats()[0])
+        return False
+
+    def aborted(reason: str) -> AutoTuneResult:
+        return AutoTuneResult(False, "Остановлено", str(raw_base.get("strategy", "")),
+                              (), probe_hosts, 0, tuple(details + [reason]))
+
+    for cand_idx, candidate in enumerate(CANDIDATE_PROFILES, start=1):
+        if should_stop():
+            return aborted("Подбор отменён перед проверкой сети.")
+        if on_progress is not None:
+            try:
+                on_progress(cand_idx, total_candidates, candidate.name)
+            except Exception:
+                pass
         cand_raw = _apply_candidate_to_raw(raw_base, candidate)
         cand_raw["target_domains"] = probe_domains
         tmp_cfg = _build_probe_config(cand_raw)
@@ -309,6 +349,7 @@ def run_autotune(
         stop_ev = threading.Event()
         ready_ev = threading.Event()
         worker_err: list[str] = []
+        wd_holder: list[Any] = []
 
         cand_uses_autottl = (
             (tmp_cfg.strategy == "zapret_alt2" and tmp_cfg.alt2_fake_method == "auto_ttl")
@@ -330,22 +371,21 @@ def run_autotune(
                 import pydivert
 
                 factory = pydivert.WinDivert
-                wd_err = getattr(pydivert, "WinDivertError", None)
-            else:
-                wd_err = None
-            wd_errors: tuple[type[BaseException], ...] = (
-                (wd_err, OSError)
-                if wd_err is not None and not issubclass(wd_err, OSError)
-                else (OSError,)
-            )
-            log = logger or logging.getLogger("opengate_autotune")
+            log = logger or logging.getLogger("kanso_autotune")
             try:
                 with factory(wd_filter) as wd:
+                    wd_holder.append(wd)
                     ready_ev.set()
                     while not stop_ev.is_set():
                         try:
-                            pkt = wd.recv(timeout=0.15)
+                            pkt = wd.recv() if use_real_wd else wd.recv(timeout=0.15)
                         except TimeoutError:
+                            continue
+                        except OSError:
+                            if stop_ev.is_set():
+                                break
+                            raise
+                        if pkt is None:
                             continue
                         core_main.handle_packet(
                             wd,
@@ -361,15 +401,19 @@ def run_autotune(
                             flow_tracker=flow_tracker,
                         )
             except Exception as exc:
-                worker_err.append(str(exc))
+                if not stop_ev.is_set():
+                    worker_err.append(str(exc))
                 ready_ev.set()
 
         th = threading.Thread(target=_probe_worker, daemon=True)
         th.start()
-        ready_ev.wait(timeout=2.0)
+        if not ready_ev.wait(timeout=2.0):
+            worker_err.append("Тайм-аут запуска проверки WinDivert")
 
         if worker_err:
             stop_ev.set()
+            if use_real_wd and wd_holder:
+                _shutdown_probe_wd(wd_holder[0])
             th.join(timeout=1.5)
             details.append(f"{candidate.name}: ошибка WinDivert ({worker_err[0]})")
             break
@@ -379,6 +423,8 @@ def run_autotune(
         total_ms = 0.0
         try:
             for host in probe_hosts:
+                if should_stop():
+                    return aborted("Проверка отменена.")
                 ok, ms = probe(host, 443, probe_timeout)
                 total_ms += ms
                 if ok:
@@ -387,8 +433,12 @@ def run_autotune(
                     failed.append(host)
         finally:
             stop_ev.set()
+            if use_real_wd and wd_holder:
+                _shutdown_probe_wd(wd_holder[0])
             th.join(timeout=1.5)
 
+        if th.is_alive() or worker_err or should_stop():
+            return aborted("Проверка не завершена. Профиль не сохранён.")
         elapsed_int = int(round(total_ms))
         details.append(
             f"{candidate.name}: {len(passed)}/{len(probe_hosts)} ({elapsed_int} мс)"
@@ -406,6 +456,8 @@ def run_autotune(
         if len(passed) == len(probe_hosts):
             break
 
+    if should_stop():
+        return aborted("Сохранение отменено.")
     if best_candidate is not None:
         final_raw = _apply_candidate_to_raw(raw_base, best_candidate)
         _write_json_atomic(config_path, final_raw)
@@ -618,7 +670,11 @@ def download_rkn_registry(
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "OpenGate/1.0"})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                text = resp.read().decode("utf-8", errors="ignore")
+                limit = 8 * 1024 * 1024
+                body = resp.read(limit + 1)
+                if len(body) > limit:
+                    raise ValueError("Список превышает 8 МиБ")
+                text = body.decode("utf-8-sig")
             domains: list[str] = []
             seen: set[str] = set()
             for line in text.splitlines():
@@ -632,7 +688,21 @@ def download_rkn_registry(
             if len(domains) < 100:
                 last_err = f"Слишком короткий список ({len(domains)}) с {url}"
                 continue
-            out_file.write_text("\n".join(domains) + "\n", encoding="utf-8")
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target_dir,
+                                             delete=False) as tmp:
+                name = tmp.name
+                try:
+                    tmp.write("\n".join(domains) + "\n")
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                except BaseException:
+                    tmp.close()
+                    Path(name).unlink(missing_ok=True)
+                    raise
+            try:
+                os.replace(name, out_file)
+            finally:
+                Path(name).unlink(missing_ok=True)
             return True, len(domains), f"Загружено {len(domains)} доменов реестра РФ"
         except Exception as exc:
             last_err = str(exc)

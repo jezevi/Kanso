@@ -7,7 +7,8 @@
     "meta_x": true,
     "popular": true,
     "dev_media": false,
-    "rf_registry": true
+    "rf_registry": true,
+    "fortnite": false
   },
   "telegram_cidrs": [
     "149.154.160.0/20",
@@ -211,9 +212,28 @@
       ]
     ],
     "discord_repeats": 6,
-    "fake_ttl": null
+    "fake_ttl": null,
+    "discord_cutoff": 0,
+    "game_udp_port_ranges": [
+      [
+        7777,
+        9999
+      ],
+      [
+        15000,
+        15999
+      ],
+      [
+        27000,
+        27200
+      ]
+    ],
+    "game_repeats": 12,
+    "game_cutoff": 2
   },
   "process_cache_ttl_sec": 0.5,
   "log_level": "INFO",
-  "log_file": "opengate.log"
+  "log_file": "kanso.log",
+  "config_version": 222,
+  "game_mode": false
 }

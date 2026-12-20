@@ -9,6 +9,7 @@ _IPV6_EXT_8B_HEADERS = frozenset({0, 43, 60})
 _TCP_PROTOCOL = 6
 _UDP_PROTOCOL = 17
 _TCP_FLAG_PSH = 0x08
+_MAX_U16 = 65535
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,8 @@ def parse_tcp_layout(raw: bytes, payload_len: int) -> PacketLayout:
 def parse_udp_layout(raw: bytes, payload_len: int) -> PacketLayout:
     """Determine IP version, UDP header offset, and total header length from raw bytes."""
     ip_version, l4_offset = _parse_ip_l4_offset(raw, expected_protocol=_UDP_PROTOCOL, min_l4_len=8)
+    if int.from_bytes(raw[l4_offset + 4:l4_offset + 6], "big") != len(raw) - l4_offset:
+        raise ValueError("Invalid UDP length.")
     header_len = l4_offset + 8
     if header_len + payload_len != len(raw):
         raise ValueError(
@@ -67,6 +70,13 @@ def _parse_ip_l4_offset(
         ip_header_len = (raw[0] & 0x0F) * 4
         if ip_header_len < 20 or len(raw) < ip_header_len + min_l4_len:
             raise ValueError("Invalid IPv4 header length.")
+        if int.from_bytes(raw[2:4], "big") != len(raw):
+            raise ValueError("IPv4 total length mismatch.")
+        if raw[6] & 0x20:
+            raise ValueError("Incomplete IPv4 datagram.")
+        frag_off = int.from_bytes(raw[6:8], "big") & 0x1FFF
+        if frag_off != 0:
+            raise ValueError(f"Non-initial IPv4 fragment (offset={frag_off}) has no L4 header.")
         if raw[9] != expected_protocol:
             raise ValueError(f"Expected IPv4 protocol {expected_protocol}, got {raw[9]}.")
         return 4, ip_header_len
@@ -74,6 +84,8 @@ def _parse_ip_l4_offset(
     if ip_version == 6:
         if len(raw) < 40 + min_l4_len:
             raise ValueError("Packet too short for IPv6 + L4 headers.")
+        if int.from_bytes(raw[4:6], "big") != len(raw) - 40:
+            raise ValueError("IPv6 payload length mismatch.")
         return 6, _find_ipv6_l4_offset(raw, expected_protocol, min_l4_len)
 
     raise ValueError(f"Unsupported IP version: {ip_version}.")
@@ -91,6 +103,13 @@ def _find_ipv6_l4_offset(raw: bytes, expected_protocol: int, min_l4_len: int) ->
         if next_hdr in _IPV6_EXT_8B_HEADERS:
             pos += (raw[pos + 1] + 1) * 8
         elif next_hdr == 44:  # Fragment header (fixed 8 bytes)
+            if pos + 8 > len(raw):
+                raise ValueError("Truncated IPv6 Fragment header.")
+            frag_offset = (int.from_bytes(raw[pos + 2 : pos + 4], "big") >> 3) & 0x1FFF
+            if raw[pos + 3] & 1:
+                raise ValueError("Incomplete IPv6 datagram.")
+            if frag_offset != 0:
+                raise ValueError(f"Non-initial IPv6 fragment (offset={frag_offset}) has no L4 header.")
             pos += 8
         elif next_hdr == 51:  # Authentication header
             pos += (raw[pos + 1] + 2) * 4
@@ -115,7 +134,10 @@ def _apply_ip_updates(
 ) -> None:
     """Update IP length, Identification, and TTL/Hop-Limit in ``new_raw``."""
     if ip_version == 4:
-        new_raw[2:4] = len(new_raw).to_bytes(2, "big")
+        total_len = len(new_raw)
+        if total_len > _MAX_U16:
+            raise ValueError(f"IPv4 packet length {total_len} exceeds 65535 bytes.")
+        new_raw[2:4] = total_len.to_bytes(2, "big")
         if ip_id_zero:
             new_raw[4:6] = b"\x00\x00"
         elif ip_id_delta:
@@ -124,7 +146,10 @@ def _apply_ip_updates(
         if ttl is not None:
             new_raw[8] = max(1, min(255, int(ttl)))
     elif ip_version == 6:
-        new_raw[4:6] = (len(new_raw) - 40).to_bytes(2, "big")
+        v6_payload_len = len(new_raw) - 40
+        if v6_payload_len < 0 or v6_payload_len > _MAX_U16:
+            raise ValueError(f"IPv6 payload length {v6_payload_len} out of range (0..65535).")
+        new_raw[4:6] = v6_payload_len.to_bytes(2, "big")
         if ttl is not None:
             new_raw[7] = max(1, min(255, int(ttl)))
 
@@ -187,6 +212,7 @@ def build_tcp_packet(
     ttl: int | None = None,
     tcp_ts_delta: int = 0,
     corrupt_tcp_checksum: bool = False,
+    recalculate_checksums: bool = True,
     packet_factory: Callable[..., Any] | None = None,
 ) -> Any:
     """Create a new TCP Packet cloned from ``template_packet`` with updated payload and headers."""
@@ -221,7 +247,8 @@ def build_tcp_packet(
         interface=template_packet.interface,
         direction=template_packet.direction,
     )
-    packet.recalculate_checksums()
+    if recalculate_checksums or corrupt_tcp_checksum:
+        packet.recalculate_checksums()
 
     if corrupt_tcp_checksum:
         orig_cksum = int.from_bytes(packet.raw[tcp_off + 16 : tcp_off + 18], "big")
@@ -240,6 +267,7 @@ def build_udp_packet(
     *,
     ip_id_delta: int = 0,
     ttl: int | None = None,
+    recalculate_checksums: bool = True,
     packet_factory: Callable[..., Any] | None = None,
 ) -> Any:
     """Create a new UDP Packet cloned from ``template_packet`` with updated payload and headers."""
@@ -247,6 +275,10 @@ def build_udp_packet(
         import pydivert
 
         packet_factory = pydivert.Packet
+
+    udp_len = 8 + len(new_payload)
+    if udp_len > _MAX_U16:
+        raise ValueError(f"UDP length {udp_len} exceeds 65535 bytes.")
 
     orig_raw = bytes(template_packet.raw)
     new_raw = bytearray(orig_raw[: layout.header_len])
@@ -260,7 +292,6 @@ def build_udp_packet(
     )
 
     udp_off = layout.l4_offset
-    udp_len = 8 + len(new_payload)
     new_raw[udp_off + 4 : udp_off + 6] = udp_len.to_bytes(2, "big")
 
     packet = packet_factory(
@@ -268,5 +299,6 @@ def build_udp_packet(
         interface=template_packet.interface,
         direction=template_packet.direction,
     )
-    packet.recalculate_checksums()
+    if recalculate_checksums:
+        packet.recalculate_checksums()
     return packet

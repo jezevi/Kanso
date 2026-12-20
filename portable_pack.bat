@@ -1,13 +1,9 @@
 @echo off
-chcp 65001 > nul
+setlocal
 cd /d "%~dp0"
-
-echo Проверка и установка PyInstaller...
-python -m pip install pyinstaller --quiet
-
-echo Сборка портативного OpenGate.exe по OpenGate.spec...
-python -m PyInstaller --noconfirm --clean OpenGate.spec
-
-echo.
-echo Готово! Портативная папка собрана в: "%~dp0dist\OpenGate"
-pause
+python -m PyInstaller --clean --noconfirm Kanso.spec
+if errorlevel 1 exit /b 1
+copy /y "README_*.txt" "dist\Kanso\" >nul
+if errorlevel 1 exit /b 1
+echo Done: dist\Kanso\Kanso.exe
+endlocal

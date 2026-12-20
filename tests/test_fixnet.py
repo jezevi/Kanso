@@ -546,7 +546,8 @@ class MainFlowTests(unittest.TestCase):
         self.assertEqual(cfg.quic_mode, "drop")
         self.assertTrue(cfg.multisplit)
         self.assertTrue(cfg.auto_tune_on_new_network)
-        self.assertNotIn("inbound", app_main.build_windivert_filter(cfg))
+        self.assertNotIn("tcp.Syn and tcp.Ack", app_main.build_windivert_filter(cfg))
+        self.assertIn("tcp.Rst and tcp.PayloadLength == 0", app_main.build_windivert_filter(cfg))
         # Geo-blocked AI/streaming services must NOT be present
         self.assertNotIn("chatgpt.com", cfg.target_domains)
         self.assertNotIn("openai.com", cfg.target_domains)
@@ -705,8 +706,8 @@ class MainFlowTests(unittest.TestCase):
 
     def test_bypass_engine_and_desktop_bridge_lifecycle(self) -> None:
         self.assertTrue((PROJECT_ROOT / "ui" / "index.html").is_file())
-        self.assertTrue((PROJECT_ROOT / "OpenGate.pyw").is_file())
-        self.assertTrue((PROJECT_ROOT / "OpenGate.vbs").is_file())
+        self.assertTrue((PROJECT_ROOT / "Kanso.pyw").is_file())
+        self.assertTrue((PROJECT_ROOT / "Kanso.vbs").is_file())
 
         matcher = DomainMatcher(["^discord.com", "youtube.com"])
         self.assertTrue(matcher.matches("discord.com"))
@@ -801,7 +802,8 @@ class MainFlowTests(unittest.TestCase):
             fake_method="auto_ttl",
         )
         wd_filter = app_main.build_windivert_filter(cfg)
-        self.assertIn("inbound and tcp and tcp.Syn", wd_filter)
+        self.assertIn("inbound and tcp", wd_filter)
+        self.assertIn("tcp.Syn and tcp.Ack", wd_filter)
         ok, pos, msg = pydivert.WinDivert.check_filter(wd_filter)
         self.assertTrue(ok, f"Invalid auto_ttl filter at {pos}: {msg} ({wd_filter})")
 
@@ -829,9 +831,9 @@ class MainFlowTests(unittest.TestCase):
             probe_calls = {"count": 0}
 
             def fake_probe(host: str, port: int, timeout: float) -> tuple[bool, float]:
-                # Fail first 2 candidates (4 calls), succeed on 3rd candidate (Fake + Split Auto-TTL)
+                # Fail first 3 candidates (6 calls: ALT2, ALT11, MultiSplit), succeed on 4th (Fake + Split Auto-TTL-2)
                 probe_calls["count"] += 1
-                if probe_calls["count"] <= 4:
+                if probe_calls["count"] <= 6:
                     return False, 200.0
                 return True, 35.0
 
@@ -1669,9 +1671,9 @@ class MainFlowTests(unittest.TestCase):
                 seen_profiles.append(host)
                 idx = len(seen_profiles) - 1
                 prof_idx = idx // 2
-                if prof_idx == 2 and host == "discord.com":
+                if prof_idx == 3 and host == "discord.com":
                     return True, 120.0
-                if prof_idx >= 3:
+                if prof_idx >= 4:
                     return True, 150.0
                 return False, 1500.0
             return True, 150.0
@@ -1972,11 +1974,12 @@ class MainFlowTests(unittest.TestCase):
         self.assertEqual(len(wd.sent), 7)
         fake_sizes = [len(p.payload) for p, _ in wd.sent[:6]]
         self.assertEqual(fake_sizes, [1200, 1200, 1200, 1200, 1250, 1250])
-        # Fake #0 IP ID must differ from original packet IP ID
+        # Fake #0 IP ID must differ from original packet IP ID, and real QUIC Initial bytes
+        # stay intact (preserving RFC 9001 AEAD key / whitelisted SNI for DPI).
         fake0_ip_id = int.from_bytes(wd.sent[0][0].raw[4:6], "big")
         self.assertEqual(fake0_ip_id, (orig_ip_id + 1) & 0xFFFF)
-        # Randomized DCIDs differ across fakes
-        self.assertNotEqual(bytes(wd.sent[0][0].payload[:16]), bytes(wd.sent[1][0].payload[:16]))
+        self.assertEqual(bytes(wd.sent[0][0].payload), p1)
+        self.assertEqual(bytes(wd.sent[4][0].payload), p2)
 
         # 3) Legacy config.json + network_profiles.json with quic_mode='fake' auto-migrate once to 'drop'
         with tempfile.TemporaryDirectory() as tmpdir:

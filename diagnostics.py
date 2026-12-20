@@ -1,15 +1,17 @@
-"""Windows system-proxy repair, DPI vs IP-block diagnostics, and Cloudflare Worker probe."""
+"""Windows system-proxy repair, DPI vs IP-block diagnostics, Worker probe, and sanitized export."""
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import platform
+import re
 import socket
 import ssl
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterable
 
 from tg_ws_bridge import (
     WebSocketClient,
@@ -19,6 +21,16 @@ from tg_ws_bridge import (
 
 INTERNET_OPTION_SETTINGS_CHANGED = 39
 INTERNET_OPTION_REFRESH = 37
+
+_PRIVATE_IPV4_RE = re.compile(
+    r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}"
+    r"|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}"
+    r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}"
+    r"|169\.254\.\d{1,3}\.\d{1,3})\b"
+)
+_PRIVATE_IPV6_RE = re.compile(
+    r"\b(?:fe80:[0-9a-fA-F:]+|fc[0-9a-fA-F]{2}:[0-9a-fA-F:]+|fd[0-9a-fA-F]{2}:[0-9a-fA-F:]+)\b"
+)
 
 
 @dataclass(frozen=True)
@@ -30,14 +42,22 @@ class DiagnosticTarget:
     host: str
     ip_override: str | None = None
     port: int = 443
+    check_http: bool = True
 
 
 DIAGNOSTIC_TARGETS: tuple[DiagnosticTarget, ...] = (
     DiagnosticTarget("youtube", "YouTube", "www.youtube.com"),
     DiagnosticTarget("youtube_cdn", "YouTube CDN", "i.ytimg.com"),
     DiagnosticTarget("discord", "Discord", "discord.com"),
+    DiagnosticTarget("fortnite", "Fortnite / Epic", "www.epicgames.com"),
     DiagnosticTarget("cloudflare", "Cloudflare", "workers.dev"),
-    DiagnosticTarget("telegram_ws", "Telegram WS", "kws2-1.web.telegram.org", ip_override="149.154.167.220"),
+    DiagnosticTarget(
+        "telegram_ws",
+        "Telegram WS",
+        "kws2-1.web.telegram.org",
+        ip_override="149.154.167.220",
+        check_http=False,
+    ),
 )
 
 
@@ -150,17 +170,32 @@ def probe_endpoint(
             "host": target.host,
             "ip": ip_addr,
             "status": "ip_blocked",
-            "label": "IP-блок (SYN)",
-            "detail": f"{ip_addr}:{target.port} — {exc} (нужен Worker/прокси)",
+            "label": "Нет TCP-соединения",
+            "detail": f"{ip_addr}:{target.port} — {exc}",
             "latency_ms": elapsed,
         }
 
-    ctx = ssl.create_default_context()
     tls_sock: socket.socket | None = None
     try:
+        ctx = ssl.create_default_context()
         raw_sock.settimeout(tls_timeout)
         tls_sock = ctx.wrap_socket(raw_sock, server_hostname=target.host)
+        http_code: int | None = None
+        if target.check_http and hasattr(tls_sock, "sendall") and hasattr(tls_sock, "recv"):
+            tls_sock.sendall(
+                f"HEAD / HTTP/1.1\r\nHost: {target.host}\r\nConnection: close\r\n\r\n".encode("ascii")
+            )
+            resp = tls_sock.recv(256)
+            if isinstance(resp, (bytes, bytearray)) and resp.startswith(b"HTTP/"):
+                parts = resp.split(b" ", 2)
+                if len(parts) >= 2 and parts[1].isdigit():
+                    http_code = int(parts[1])
         elapsed = int((time.perf_counter() - started) * 1000)
+        detail = (
+            f"{ip_addr}:{target.port} TLS OK (HTTP {http_code})"
+            if http_code is not None
+            else f"{ip_addr}:{target.port} TLS OK"
+        )
         return {
             "key": target.key,
             "title": target.title,
@@ -168,7 +203,19 @@ def probe_endpoint(
             "ip": ip_addr,
             "status": "ok",
             "label": f"Доступен ({elapsed} мс)",
-            "detail": f"{ip_addr}:{target.port} TLS OK",
+            "detail": detail,
+            "latency_ms": elapsed,
+        }
+    except ssl.SSLCertVerificationError as exc:
+        elapsed = int((time.perf_counter() - started) * 1000)
+        return {
+            "key": target.key,
+            "title": target.title,
+            "host": target.host,
+            "ip": ip_addr,
+            "status": "tls_mitm",
+            "label": "Сертификат не прошёл проверку",
+            "detail": f"{ip_addr}:{target.port} — сертификат не прошёл проверку ({exc})",
             "latency_ms": elapsed,
         }
     except (ssl.SSLError, OSError) as exc:
@@ -179,8 +226,8 @@ def probe_endpoint(
             "host": target.host,
             "ip": ip_addr,
             "status": "dpi_blocked",
-            "label": "DPI-блок TLS",
-            "detail": f"{ip_addr}:{target.port} — {exc} (подходит для OpenGate)",
+            "label": "Ошибка TLS или HTTP",
+            "detail": f"{ip_addr}:{target.port} — {exc}",
             "latency_ms": elapsed,
         }
     finally:
@@ -237,7 +284,7 @@ def run_network_diagnostics(worker_host: str = "") -> dict[str, Any]:
 
     counts = {
         "ok": sum(1 for item in results if item["status"] == "ok"),
-        "dpi_blocked": sum(1 for item in results if item["status"] == "dpi_blocked"),
+        "dpi_blocked": sum(1 for item in results if item["status"] in ("dpi_blocked", "tls_mitm")),
         "ip_blocked": sum(1 for item in results if item["status"] == "ip_blocked"),
     }
     return {
@@ -246,3 +293,76 @@ def run_network_diagnostics(worker_host: str = "") -> dict[str, Any]:
         "items": results,
         "summary": counts,
     }
+
+
+def sanitize_log_line(
+    line: str,
+    *,
+    private_domains: Iterable[str] = (),
+    worker_host: str = "",
+) -> str:
+    """Redact RFC1918/CGNAT/link-local IPs, custom domains, and Worker host from log text."""
+    out = _PRIVATE_IPV4_RE.sub("<private-ip>", line)
+    out = _PRIVATE_IPV6_RE.sub("<private-ipv6>", out)
+    if worker_host:
+        out = out.replace(worker_host, "<worker-host>")
+    for dom in private_domains:
+        d = dom.strip().lower()
+        if d and len(d) >= 4:
+            out = re.sub(re.escape(d), "<custom-domain>", out, flags=re.IGNORECASE)
+    return out
+
+
+def build_diagnostic_export(
+    state: dict[str, Any],
+    logs: Iterable[str],
+    *,
+    include_private: bool = False,
+    app_version: str = "2.2.0",
+) -> str:
+    """Assemble a plain-text support/diagnostic bundle (sanitized by default)."""
+    if not include_private:
+        # Keep only numeric and boolean fields and enumerated strategy names.
+        state = dict(state)
+        for key in ("stats", "tg_proxy", "system_proxy"):
+            state[key] = {k:v for k,v in (state.get(key) or {}).items() if type(v) in (bool,int,float)}
+        for key in ("is_admin","running","domain_count","udp_enabled","quic_drop","game_mode","ru_bypass_protect"):
+            if type(state.get(key)) not in (int,bool):
+                state[key] = None
+        if state.get("strategy") not in ("zapret_alt2","split","multisplit","fake","fake_split"):
+            state["strategy"] = "<other>"
+        state["active_profile_label"] = "details omitted"
+    worker = str(state.get("tg_ws_worker", "") or "")
+    stats = state.get("stats") or {}
+    tg = state.get("tg_proxy") or {}
+    sp = state.get("system_proxy") or {}
+    sp_srv = str(sp.get("server", "") or "")
+    lines = [
+        f"=== Kanso v{app_version} Diagnostic Report ===",
+        f"Generated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        f"OS: {platform.system()} {platform.release()} ({platform.machine()}) | Python {platform.python_version()}",
+        f"Admin: {state.get('is_admin')} | Running: {state.get('running')} | Strategy: {state.get('strategy')} ({state.get('active_profile_label', '')})",
+        f"Domains: {state.get('domain_count')} | UDP: {state.get('udp_enabled')} | QUIC Drop: {state.get('quic_drop')} | Game Mode: {state.get('game_mode')} | RU Protect: {state.get('ru_bypass_protect')}",
+        f"Sanitized: {not include_private}",
+        f"Counters: TLS={stats.get('tls', 0)} UDP={stats.get('udp', 0)} Passthrough={stats.get('passthrough', 0)} Uptime={stats.get('uptime_sec', 0)}s",
+        f"Telegram WSS: enabled={tg.get('enabled')} port={tg.get('port')} conn={tg.get('connections', 0)} relay={tg.get('ws_relayed', 0)} fallback={tg.get('tcp_fallback', 0)} worker={'<set>' if (worker and not include_private) else (worker or '<none>')}",
+        f"Windows System Proxy: enabled={sp.get('enabled')} server={sp_srv or '<none>'} local_alive={sp.get('local_alive')}",
+    ]
+    if not include_private:
+        # Never pass free-form probe errors, proxy URIs or log messages into public exports.
+        summary = (state.get("diagnostics") or {}).get("summary") or {}
+        lines += ["", "--- Network probe counts ---"]
+        for key in ("ok", "dpi_blocked", "ip_blocked"):
+            value = summary.get(key, 0)
+            lines.append(f"{key} = {value if type(value) is int else 0}")
+        lines.append("Private logs and endpoint details omitted.")
+        return "\n".join(lines) + "\n"
+    diag = state.get("diagnostics")
+    if isinstance(diag, dict) and diag.get("items"):
+        lines.extend(["", "--- Network Probes ---"])
+        for item in diag["items"]:
+            h, d = str(item.get("host", "")), str(item.get("detail", ""))
+            lines.append(f"  [{item.get('status')}] {item.get('title')} ({h}): {item.get('label')} | {d}")
+    lines.extend(["", "--- Recent Logs ---"])
+    lines.extend(logs)
+    return "\n".join(lines) + "\n"

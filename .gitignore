@@ -9,6 +9,7 @@ __pycache__/
 build/
 build_v*/
 dist/
+dist_kanso/
 dist_stage/
 dist_release/
 dist_v*/

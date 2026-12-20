@@ -339,6 +339,11 @@ def ip_to_telegram_dc(addr: str) -> int | None:
     return None
 
 
+def _allowed_telegram_target(host: str, port: int) -> bool:
+    # Only literal IPs in the bundled data-center table. No DNS on this path.
+    return port in (80, 443, 5222) and ip_to_telegram_dc(host) is not None
+
+
 def candidate_ws_hosts(dc_id: int, *, is_media: bool = False) -> tuple[str, ...]:
     """Return prioritized Telegram WSS domains for ``dc_id``."""
     planet = _DC_PLANET_NAMES.get(dc_id, f"dc{dc_id}")
@@ -425,17 +430,34 @@ def inspect_windows_system_proxy() -> dict[str, Any]:
 
 def _normalize_worker_host(raw: str) -> str:
     """Extract hostname from a plain host or https/wss URL for Cloudflare Worker relay."""
-    val = (raw or "").strip()
+    val = (raw or "").replace("\r", "").replace("\n", "").strip()
     if not val:
         return ""
     if "://" in val:
         parsed = urllib.parse.urlparse(val)
-        return (parsed.hostname or "").strip()
-    return val.split("/", 1)[0].strip()
+        return (parsed.hostname or "").strip().lower()
+    return val.split("/", 1)[0].split(":", 1)[0].strip().lower()
+
+
+def _is_safe_redirect_target(orig_host: str, new_host: str) -> bool:
+    """Reject redirects to localhost, private/link-local/reserved IPs, or unrelated domains."""
+    cand = (new_host or "").strip().lower()
+    if not cand or cand in ("localhost", "localhost.localdomain"):
+        return False
+    try:
+        ip = ipaddress.ip_address(cand)
+        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved:
+            return False
+    except ValueError:
+        pass
+    orig = (orig_host or "").strip().lower()
+    return cand == orig or cand.endswith(".web.telegram.org") or cand.endswith(".telegram.org")
 
 
 def _load_worker_host() -> str:
-    env_val = _normalize_worker_host(os.environ.get("OPENGATE_TG_WORKER", ""))
+    env_val = _normalize_worker_host(
+        os.environ.get("KANSO_TG_WORKER") or os.environ.get("OPENGATE_TG_WORKER") or ""
+    )
     if env_val:
         return env_val
     try:
@@ -489,6 +511,10 @@ def _connect_ipv4_first(
             errors.append(f"DNS-AAAA({host})={exc}")
 
     for fam, sa in candidates[:6]:
+        address = ipaddress.ip_address(sa[0])
+        if (not address.is_global or address.is_multicast or
+                (address.version == 6 and address.ipv4_mapped is not None)):
+            continue
         sock = socket.socket(fam, socket.SOCK_STREAM)
         sock.settimeout(timeout)
         _set_nodelay(sock)
@@ -505,8 +531,14 @@ def _connect_ipv4_first(
     raise OSError(f"Cannot resolve {host}:{port}")
 
 
+_MAX_WS_FRAME_BYTES = 16 * 1024 * 1024
+_MAX_CONCURRENT_CLIENTS = 128
+
+
 class WebSocketClient:
     """Minimal RFC-6455 binary WebSocket client over a socket (TLS or plain)."""
+
+    MAX_FRAME_BYTES = _MAX_WS_FRAME_BYTES
 
     def __init__(self, sock: socket.socket, initial_rx: bytes = b"") -> None:
         self._sock = sock
@@ -537,32 +569,43 @@ class WebSocketClient:
         skip_ips: set[str] | None = None,
         _redirects_left: int = 1,
     ) -> "WebSocketClient":
+        safe_host = host.replace("\r", "").replace("\n", "").strip()
+        safe_path = path.replace("\r", "").replace("\n", "").strip() or "/apiws"
+        if not safe_path.startswith("/"):
+            safe_path = "/" + safe_path
+        if not safe_host.isascii() or not safe_path.isascii() or any(
+                ord(c) <= 32 or ord(c) >= 127 for c in safe_host + safe_path):
+            raise ValueError("Invalid WebSocket request target")
         raw_sock = _connect_ipv4_first(
-            host,
+            safe_host,
             port,
             timeout=timeout,
             fallback_ip=fallback_ip,
             skip_ips=skip_ips,
         )
-        peer_ip = str(raw_sock.getpeername()[0]) if hasattr(raw_sock, "getpeername") else host
+        try:
+            peer_ip = str(raw_sock.getpeername()[0]) if hasattr(raw_sock, "getpeername") else safe_host
+        except BaseException:
+            raw_sock.close()
+            raise
         sock: socket.socket = raw_sock
         if use_tls:
-            ctx = ssl.create_default_context()
             try:
-                sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-            except OSError as exc:
+                ctx = ssl.create_default_context()
+                sock = ctx.wrap_socket(raw_sock, server_hostname=safe_host)
+            except (OSError, ValueError) as exc:
                 if skip_ips is not None and peer_ip:
                     skip_ips.add(peer_ip)
                 raw_sock.close()
-                raise ConnectionError(f"TLS {host} ({peer_ip}): {exc}") from exc
+                raise ConnectionError(f"TLS {safe_host} ({peer_ip}): {exc}") from exc
 
         ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
         expected_accept = base64.b64encode(
             hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()
         ).decode("ascii")
         req = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}\r\n"
+            f"GET {safe_path} HTTP/1.1\r\n"
+            f"Host: {safe_host}\r\n"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {ws_key}\r\n"
@@ -579,7 +622,7 @@ class WebSocketClient:
             while b"\r\n\r\n" not in resp_buf:
                 chunk = sock.recv(4096)
                 if not chunk:
-                    raise ConnectionError(f"EOF during WebSocket handshake ({host}/{peer_ip})")
+                    raise ConnectionError(f"EOF during WebSocket handshake ({safe_host}/{peer_ip})")
                 resp_buf.extend(chunk)
                 if len(resp_buf) > 16384:
                     raise ConnectionError("WebSocket handshake response too large")
@@ -594,40 +637,49 @@ class WebSocketClient:
         head_raw = head_bytes.decode("latin-1", errors="replace")
         lines = head_raw.split("\r\n")
         status_line = lines[0] if lines else ""
-        if "101" not in status_line:
+        status = status_line.split(None, 2)
+        if len(status) < 2 or status[:2] != ["HTTP/1.1", "101"]:
             sock.close()
-            if _redirects_left > 0 and any(code in status_line for code in (" 301 ", " 302 ", " 307 ", " 308 ")):
+            if _redirects_left > 0 and len(status) >= 2 and status[1] in ("301", "302", "307", "308"):
                 for line in lines[1:]:
                     if line.lower().startswith("location:"):
                         loc = line.split(":", 1)[1].strip()
                         parsed_loc = urllib.parse.urlparse(loc)
-                        new_host = parsed_loc.hostname or host
-                        new_path = parsed_loc.path or path
+                        new_host = (parsed_loc.hostname or safe_host).strip()
+                        if not _is_safe_redirect_target(safe_host, new_host):
+                            raise ConnectionError(f"Refused unsafe WS redirect target: {new_host}")
+                        new_path = parsed_loc.path or safe_path
                         return cls.connect(
                             new_host,
                             port=port,
                             path=new_path,
                             use_tls=use_tls,
                             timeout=timeout,
-                            fallback_ip=fallback_ip if new_host == host else None,
+                            fallback_ip=fallback_ip if new_host == safe_host else None,
                             skip_ips=skip_ips,
                             _redirects_left=_redirects_left - 1,
                         )
-            raise ConnectionError(f"WS {host} ({peer_ip}) rejected: {status_line or 'empty'}")
+            raise ConnectionError(f"WS {safe_host} ({peer_ip}) rejected: {status_line or 'empty'}")
 
-        accept_ok = False
-        for line in lines[1:]:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                if k.strip().lower() == "sec-websocket-accept":
-                    accept_ok = v.strip() == expected_accept
-                    break
-        if not accept_ok:
+        try:
+            headers: dict[str, list[str]] = {}
+            for line in lines[1:]:
+                name, colon, val = line.partition(":")
+                if not colon or not name or name.strip() != name:
+                    raise ConnectionError("Invalid WebSocket response header")
+                headers.setdefault(name.lower(), []).append(val.strip())
+            def tokens(name: str) -> set[str]:
+                return {v.strip().lower() for h in headers.get(name, ()) for v in h.split(",")}
+            if ("websocket" not in tokens("upgrade") or "upgrade" not in tokens("connection")
+                    or headers.get("sec-websocket-accept") != [expected_accept]
+                    or "sec-websocket-extensions" in headers
+                    or headers.get("sec-websocket-protocol", ["binary"]) != ["binary"]):
+                raise ConnectionError("Invalid WebSocket upgrade")
+            sock.settimeout(None)
+            return cls(sock, initial_rx=extra_bytes)
+        except BaseException:
             sock.close()
-            raise ConnectionError("Invalid Sec-WebSocket-Accept header")
-
-        sock.settimeout(None)
-        return cls(sock, initial_rx=extra_bytes)
+            raise
 
     def _send_frame(self, opcode: int, payload: bytes) -> None:
         mask_key = os.urandom(4)
@@ -664,15 +716,25 @@ class WebSocketClient:
             masked = bool(b2 & 0x80)
             length = b2 & 0x7F
 
+            if masked or b1 & 0x70 or opcode not in (0, 1, 2, 8, 9, 10):
+                raise ConnectionError("Invalid server frame")
+            if opcode >= 8 and (not fin or length > 125 or (opcode == 8 and length == 1)):
+                raise ConnectionError("Invalid control frame")
+            if opcode < 8 and (opcode == 0) != in_fragment:
+                raise ConnectionError("Invalid continuation")
             if length == 126:
                 length = struct.unpack("!H", self._read_exact(2))[0]
             elif length == 127:
                 length = struct.unpack("!Q", self._read_exact(8))[0]
 
-            mask_key = self._read_exact(4) if masked else b""
+            if length > self.MAX_FRAME_BYTES:
+                raise ConnectionError(
+                    f"WebSocket frame too large ({length} > {self.MAX_FRAME_BYTES} bytes)"
+                )
+
+            if opcode < 8 and length + len(chunks) > self.MAX_FRAME_BYTES:
+                raise ConnectionError("Fragmented WebSocket message exceeds size limit")
             payload = self._read_exact(length) if length else b""
-            if masked and payload:
-                payload = _mask_ws_payload(payload, mask_key)
 
             if opcode == 0x08:  # CLOSE
                 try:
@@ -690,11 +752,9 @@ class WebSocketClient:
                 continue
 
             if opcode in (0x01, 0x02, 0x00):
-                if opcode != 0x00 and in_fragment:
-                    chunks.clear()
                 chunks.extend(payload)
                 in_fragment = not fin
-                if fin:
+                if fin and chunks:
                     return bytes(chunks)
 
     def close(self) -> None:
@@ -721,11 +781,15 @@ class TelegramWsBridge:
         logger: logging.Logger | None = None,
         ws_connector: Callable[[int, bool], WebSocketClient] | None = None,
         worker_getter: Callable[[], str] | None = None,
+        max_clients: int = _MAX_CONCURRENT_CLIENTS,
     ) -> None:
+        if host != "127.0.0.1":
+            raise ValueError("Bridge requires IPv4 loopback")
         self.host = host
+        self._lifecycle = threading.RLock()
         self.requested_port = port
         self.port = port
-        self._logger = logger or logging.getLogger("opengate_tg_ws")
+        self._logger = logger or logging.getLogger("kanso_tg_ws")
         self._ws_connector = ws_connector
         self._worker_getter = worker_getter
 
@@ -733,6 +797,7 @@ class TelegramWsBridge:
         self._accept_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
+        self._client_sem = threading.BoundedSemaphore(max(8, int(max_clients)))
         self._active_sockets: set[socket.socket] = set()
         self._ws_clients: set[WebSocketClient] = set()
 
@@ -740,6 +805,10 @@ class TelegramWsBridge:
         self._ws_relayed = 0
         self._tcp_fallback = 0
         self._direct_ws_failed_until: float = 0.0
+
+    def reset_network_state(self) -> None:
+        """Clear direct-WSS backoff timer on wake from sleep or network switch."""
+        self._direct_ws_failed_until = 0.0
 
     @property
     def running(self) -> bool:
@@ -763,6 +832,12 @@ class TelegramWsBridge:
             }
 
     def start(self) -> int:
+        with self._lifecycle:
+            if self.host != "127.0.0.1":
+                raise ValueError("Bridge requires IPv4 loopback")
+            return self._start()
+
+    def _start(self) -> int:
         if self.running:
             return self.port
 
@@ -796,7 +871,12 @@ class TelegramWsBridge:
             name="opengate-tg-ws-accept",
             daemon=True,
         )
-        self._accept_thread.start()
+        try:
+            self._accept_thread.start()
+        except BaseException:
+            self._server_sock = self._accept_thread = None
+            srv.close()
+            raise
         if self.port != self.requested_port:
             self._logger.warning(
                 "Порт %d занят другим процессом — Telegram WS-мост запущен на %s:%d",
@@ -809,6 +889,10 @@ class TelegramWsBridge:
         return self.port
 
     def stop(self) -> None:
+        with self._lifecycle:
+            self._stop()
+
+    def _stop(self) -> None:
         self._stop_event.set()
         srv = self._server_sock
         self._server_sock = None
@@ -843,11 +927,18 @@ class TelegramWsBridge:
 
     def _register_sock(self, sock: socket.socket) -> None:
         with self._lock:
+            if self._stop_event.is_set():
+                sock.close()
+                raise ConnectionAbortedError("Bridge stopped")
             self._active_sockets.add(sock)
 
     def _unregister_sock(self, sock: socket.socket) -> None:
         with self._lock:
             self._active_sockets.discard(sock)
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         try:
             sock.close()
         except OSError:
@@ -857,22 +948,40 @@ class TelegramWsBridge:
         srv = self._server_sock
         if srv is None:
             return
-        while not self._stop_event.is_set():
+        while not self._stop_event.is_set() and srv is self._server_sock:
             try:
                 client_sock, _ = srv.accept()
             except TimeoutError:
                 continue
             except OSError:
                 break
+            if not self._client_sem.acquire(blocking=False):
+                try:
+                    client_sock.close()
+                except OSError:
+                    pass
+                continue
             with self._lock:
                 self._connections += 1
-            self._register_sock(client_sock)
-            threading.Thread(
-                target=self._handle_client,
-                args=(client_sock,),
-                name="opengate-tg-ws-conn",
-                daemon=True,
-            ).start()
+            try:
+                self._register_sock(client_sock)
+                threading.Thread(
+                    target=self._handle_client_guarded,
+                    args=(client_sock,),
+                    name="kanso-tg-ws-conn",
+                    daemon=True,
+                ).start()
+            except (OSError, RuntimeError) as exc:
+                self._unregister_sock(client_sock)
+                self._client_sem.release()
+                if not self._stop_event.is_set():
+                    self._logger.warning("Не удалось принять соединение. %s", exc)
+
+    def _handle_client_guarded(self, client: socket.socket) -> None:
+        try:
+            self._handle_client(client)
+        finally:
+            self._client_sem.release()
 
     def _log_system_proxy_notice_once(self) -> None:
         if self.port <= 0:
@@ -957,21 +1066,24 @@ class TelegramWsBridge:
         if ver != 0x05:
             self._logger.info("Telegram мост: клиент подключился не по SOCKS5 (byte0=0x%02x) — выберите SOCKS5 127.0.0.1:%d", ver, self.port)
             return None
-        _recv_exact(client, nmethods)
+        if 0 not in _recv_exact(client, nmethods):
+            client.sendall(bytes((5, 255)))
+            return None
         client.sendall(b"\x05\x00")  # NO AUTH
 
         req = _recv_exact(client, 4)
         ver, cmd, _, atyp = req[0], req[1], req[2], req[3]
-        if ver != 0x05 or cmd != 0x01:
+        if ver != 0x05 or cmd != 0x01 or req[2] != 0:
             self._logger.info("Telegram мост: неподдерживаемая SOCKS5-команда cmd=%d", cmd)
             client.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
             return None
 
         if atyp == 0x01:  # IPv4
             dst_addr = socket.inet_ntop(socket.AF_INET, _recv_exact(client, 4))
-        elif atyp == 0x03:  # DOMAIN
-            dlen = _recv_exact(client, 1)[0]
-            dst_addr = _recv_exact(client, dlen).decode("utf-8", errors="ignore")
+        elif atyp == 0x03:
+            # This is a local Telegram-only bridge, never a generic DNS proxy.
+            client.sendall(bytes((5, 8, 0, 1)) + bytes(6))
+            return None
         elif atyp == 0x04:  # IPv6
             dst_addr = socket.inet_ntop(socket.AF_INET6, _recv_exact(client, 16))
         else:
@@ -979,7 +1091,10 @@ class TelegramWsBridge:
             return None
 
         dst_port = struct.unpack("!H", _recv_exact(client, 2))[0]
-        client.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+        if not _allowed_telegram_target(dst_addr, dst_port):
+            client.sendall(bytes((5, 2, 0, 1)) + bytes(6))
+            return None
+        client.sendall(bytes((5, 0, 0, 1)) + bytes(6))
         return dst_addr, dst_port
 
     def _pump_ws(
@@ -992,6 +1107,9 @@ class TelegramWsBridge:
         proto_tag: bytes = b"",
     ) -> None:
         with self._lock:
+            if self._stop_event.is_set() or (isinstance(client, socket.SocketType) and client.fileno() < 0):
+                ws.close()
+                return
             self._ws_clients.add(ws)
         tx_bytes = 0
         rx_bytes = 0
@@ -1045,6 +1163,10 @@ class TelegramWsBridge:
                 rx_bytes += len(msg)
                 client.sendall(msg)
         finally:
+            try:
+                client.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             if rx_bytes == 0 and not self._stop_event.is_set():
                 self._logger.info(
                     "Telegram WS DC%d закрыт без ответа (tx=%dB, reason=%s)",
@@ -1059,10 +1181,16 @@ class TelegramWsBridge:
     def _pump_tcp(
         self, client: socket.socket, dst_host: str, dst_port: int, initial: bytes
     ) -> None:
+        if not _allowed_telegram_target(dst_host, dst_port):
+            raise PermissionError("Direct TCP target outside bridge policy")
+        if self._stop_event.is_set() or client.fileno() < 0:
+            return
         upstream = _connect_ipv4_first(dst_host, dst_port, timeout=3.0)
-        upstream.settimeout(None)
         self._register_sock(upstream)
         try:
+            if client.fileno() < 0:
+                return
+            upstream.settimeout(None)
             if initial:
                 upstream.sendall(initial)
 
@@ -1107,9 +1235,13 @@ class TelegramWsBridge:
             is_tls_or_http = first_chunk.startswith((b"\x16\x03", b"GET ", b"POST ", b"HEAD "))
             if len(first_chunk) < 64 and not is_tls_or_http and ip_to_telegram_dc(dst_addr) is not None:
                 buf = bytearray(first_chunk)
-                client.settimeout(1.5)
+                deadline = time.monotonic() + 1.5
                 while len(buf) < 64:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
                     try:
+                        client.settimeout(remaining)
                         more = client.recv(64 - len(buf))
                     except OSError:
                         break

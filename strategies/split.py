@@ -86,6 +86,7 @@ def apply_split_strategy(
             ip_id_delta=0 if ip_id_zero else idx,
             ip_id_zero=ip_id_zero,
             clear_psh=(idx < len(raw_chunks) - 1),
+            recalculate_checksums=False,
             packet_factory=packet_factory,
         )
         for idx, (chunk_seq, chunk_data) in enumerate(raw_chunks)

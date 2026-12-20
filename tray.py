@@ -10,13 +10,19 @@ import sys
 import threading
 from typing import Callable
 
-AUTOSTART_TASK_NAME = "OpenGateAutoStart"
+AUTOSTART_TASK_NAME = "KansoAutoStart"
+LEGACY_AUTOSTART_TASK_NAME = "OpenGateAutoStart"
 
 _WM_USER = 0x0400
 _WM_TRAY = _WM_USER + 20
 _WM_COMMAND = 0x0111
 _WM_CLOSE = 0x0010
+_WM_QUERYENDSESSION = 0x0011
+_WM_ENDSESSION = 0x0016
 _WM_DESTROY = 0x0002
+_WM_POWERBROADCAST = 0x0218
+_PBT_APMRESUMESUSPEND = 0x0007
+_PBT_APMRESUMEAUTOMATIC = 0x0012
 _WM_LBUTTONUP = 0x0202
 _WM_LBUTTONDBLCLK = 0x0203
 _WM_RBUTTONUP = 0x0205
@@ -93,13 +99,21 @@ if sys.platform == "win32":
         ]
 
 
+def _scheduler_path() -> str:
+    directory = ctypes.create_unicode_buffer(32768)
+    size = ctypes.windll.kernel32.GetSystemDirectoryW(directory, len(directory))
+    if not 0 < size < len(directory):
+        raise OSError("Не удалось определить системную папку Windows")
+    return str(Path(directory.value) / "schtasks.exe")
+
+
 def get_autostart_enabled() -> bool:
-    """Return True if the OpenGate Task Scheduler logon task exists."""
+    """Return True if the Kanso Task Scheduler logon task exists."""
     if sys.platform != "win32":
         return False
     try:
         proc = subprocess.run(
-            ["schtasks", "/Query", "/TN", AUTOSTART_TASK_NAME],
+            [_scheduler_path(), "/Query", "/TN", AUTOSTART_TASK_NAME],
             capture_output=True,
             text=True,
             encoding="cp866",
@@ -113,16 +127,23 @@ def get_autostart_enabled() -> bool:
 
 
 def set_autostart_enabled(enabled: bool, target_cmd: str) -> tuple[bool, str]:
-    """Create or remove the elevated Task Scheduler logon entry for OpenGate."""
+    """Create or remove the elevated Task Scheduler logon entry for Kanso."""
     if sys.platform != "win32":
         return False, "Автозапуск поддерживается только в Windows"
 
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
+        # Clean up legacy OpenGateAutoStart task if present.
+        subprocess.run(
+            [_scheduler_path(), "/Delete", "/TN", LEGACY_AUTOSTART_TASK_NAME, "/F"],
+            capture_output=True,
+            creationflags=flags,
+            timeout=3,
+        )
         if enabled:
             proc = subprocess.run(
                 [
-                    "schtasks",
+                    _scheduler_path(),
                     "/Create",
                     "/TN",
                     AUTOSTART_TASK_NAME,
@@ -147,7 +168,7 @@ def set_autostart_enabled(enabled: bool, target_cmd: str) -> tuple[bool, str]:
             return False, f"Не удалось включить автозапуск ({err})"
 
         proc = subprocess.run(
-            ["schtasks", "/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"],
+            [_scheduler_path(), "/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"],
             capture_output=True,
             text=True,
             encoding="cp866",
@@ -265,6 +286,7 @@ class WindowsTrayIcon:
         on_toggle: Callable[[], None],
         on_exit: Callable[[], None],
         is_running: Callable[[], bool],
+        on_resume: Callable[[], None] | None = None,
     ) -> None:
         self._icon_path = icon_path
         self._active_icon_path = active_icon_path
@@ -272,6 +294,7 @@ class WindowsTrayIcon:
         self._on_toggle = on_toggle
         self._on_exit = on_exit
         self._is_running = is_running
+        self._on_resume = on_resume
         self._lock = threading.Lock()
         self._hwnd: int | None = None
         self._hicon: int | None = None
@@ -288,7 +311,7 @@ class WindowsTrayIcon:
         if sys.platform != "win32" or self._thread is not None:
             return
         self._thread = threading.Thread(
-            target=self._run_loop, name="opengate-tray", daemon=True
+            target=self._run_loop, name="kanso-tray", daemon=True
         )
         self._thread.start()
         self._ready.wait(timeout=2.0)
@@ -304,7 +327,7 @@ class WindowsTrayIcon:
                 return
             self._last_running = state_bool
             try:
-                tip = "OpenGate — Обход активен" if state_bool else "OpenGate — Отключено"
+                tip = "Kanso — Обход активен" if state_bool else "Kanso — Отключено"
                 flags = _NIF_TIP
                 if state_bool and self._hicon_active:
                     self._nid.hIcon = self._hicon_active
@@ -344,10 +367,10 @@ class WindowsTrayIcon:
             except Exception:
                 pass
             toggle_label = "Остановить обход" if running else "Включить обход"
-            user32.AppendMenuW(menu, _MF_STRING, _ID_SHOW, "Открыть OpenGate")
+            user32.AppendMenuW(menu, _MF_STRING, _ID_SHOW, "Открыть Kanso")
             user32.AppendMenuW(menu, _MF_STRING, _ID_TOGGLE, toggle_label)
             user32.AppendMenuW(menu, _MF_SEPARATOR, 0, None)
-            user32.AppendMenuW(menu, _MF_STRING, _ID_EXIT, "Выход")
+            user32.AppendMenuW(menu, _MF_STRING, _ID_EXIT, "Полный выход (выгрузить драйвер)")
 
             pt = wintypes.POINT()
             user32.GetCursorPos(ctypes.byref(pt))
@@ -377,7 +400,7 @@ class WindowsTrayIcon:
         wm_taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
 
         hinst = kernel32.GetModuleHandleW(None)
-        cls_name = f"OpenGateTray_{id(self)}"
+        cls_name = f"KansoTray_{id(self)}"
 
         def _wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
             if msg == _WM_TRAY:
@@ -388,6 +411,16 @@ class WindowsTrayIcon:
                 if ev == _WM_RBUTTONUP:
                     self._show_menu(hwnd)
                     return 0
+            elif msg == _WM_POWERBROADCAST:
+                if wparam in (_PBT_APMRESUMESUSPEND, _PBT_APMRESUMEAUTOMATIC) and self._on_resume:
+                    threading.Thread(target=self._on_resume, daemon=True).start()
+                return 1
+            elif msg == _WM_QUERYENDSESSION:
+                return 1
+            elif msg == _WM_ENDSESSION:
+                if wparam:
+                    threading.Thread(target=self._on_exit, daemon=True).start()
+                return 0
             elif wm_taskbar_created and msg == wm_taskbar_created:
                 # Explorer restarted — re-register tray icon so it does not vanish.
                 with self._lock:

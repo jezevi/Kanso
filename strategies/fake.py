@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from strategies.packet_utils import (
+    PacketLayout,
     build_tcp_packet,
     build_udp_packet,
     has_tcp_timestamp,
@@ -136,7 +137,8 @@ def build_fake_client_hello(
 
 def build_fake_http_request(host: str = "www.sferum.ru") -> bytes:
     """Construct a benign HTTP/1.1 GET request for HTTP DPI desync."""
-    return f"GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\n\r\n".encode("ascii")
+    safe_host = host.replace("\r", "").replace("\n", "").strip() or "www.sferum.ru"
+    return f"GET / HTTP/1.1\r\nHost: {safe_host}\r\nUser-Agent: Mozilla/5.0\r\n\r\n".encode("ascii")
 
 
 def build_fake_quic_initial(size: int = 1200) -> bytes:
@@ -177,6 +179,7 @@ def send_fake_packet(
     ip_id_zero: bool = False,
     fake_tls_pattern: bytes | None = None,
     fake_payload_override: bytes | None = None,
+    layout: PacketLayout | None = None,
     packet_factory: Callable[..., Any] | None = None,
 ) -> FakeResult:
     """Build and send ``repeats`` decoy TCP packets without sending ``packet``."""
@@ -187,13 +190,13 @@ def send_fake_packet(
 
     raw_bytes = bytes(packet.raw)
     real_payload = bytes(packet.payload)
-    layout = parse_tcp_layout(raw_bytes, len(real_payload))
+    pkt_layout = layout if layout is not None else parse_tcp_layout(raw_bytes, len(real_payload))
     orig_seq = int(packet.tcp.seq_num)
-    orig_ack = int.from_bytes(raw_bytes[layout.l4_offset + 8 : layout.l4_offset + 12], "big")
+    orig_ack = int.from_bytes(raw_bytes[pkt_layout.l4_offset + 8 : pkt_layout.l4_offset + 12], "big")
 
     corrupt_checksum = fake_method in ("bad_checksum", "both")
     use_bad_ts = fake_method == "bad_ts" and has_tcp_timestamp(
-        raw_bytes, layout.l4_offset, layout.header_len
+        raw_bytes, pkt_layout.l4_offset, pkt_layout.header_len
     )
     # If bad_ts was requested on a connection without TCP timestamps, fall back to bad_seq
     # so we never transmit an un-fooled decoy that could corrupt the real TCP stream.
@@ -219,7 +222,7 @@ def send_fake_packet(
         last_fake_len = len(fake_payload)
         fake_packet = build_tcp_packet(
             packet,
-            layout,
+            pkt_layout,
             fake_payload,
             fake_seq,
             ack_num=fake_ack,
@@ -228,6 +231,7 @@ def send_fake_packet(
             ttl=applied_ttl,
             tcp_ts_delta=ts_delta,
             corrupt_tcp_checksum=corrupt_checksum,
+            recalculate_checksums=corrupt_checksum,
             packet_factory=packet_factory,
         )
         win_divert.send(fake_packet, recalculate_checksum=not corrupt_checksum)
@@ -278,18 +282,6 @@ def apply_fake_strategy(
     return result
 
 
-def _randomize_quic_dcid(payload: bytes) -> bytes:
-    """Randomize QUIC v1/v2 Long Header DCID bytes so repeated UDP decoys are not identical."""
-    if len(payload) < 16 or (payload[0] & 0xC0) != 0xC0:
-        return payload
-    dcid_len = payload[5]
-    if 8 <= dcid_len <= 20 and 6 + dcid_len <= len(payload):
-        buf = bytearray(payload)
-        buf[6 : 6 + dcid_len] = os.urandom(dcid_len)
-        return bytes(buf)
-    return payload
-
-
 def apply_udp_fake_strategy(
     win_divert: Any,
     packet: Any,
@@ -301,7 +293,14 @@ def apply_udp_fake_strategy(
     alt_fake_payload_pattern: bytes | None = None,
     packet_factory: Callable[..., Any] | None = None,
 ) -> UdpFakeResult:
-    """Send ``repeats`` decoy UDP packets (QUIC Initial or STUN/Discord) then the real packet."""
+    """Send ``repeats`` decoy UDP packets (QUIC Initial, Discord Voice, or Game) then the real packet.
+
+    IMPORTANT: Real ``.bin`` QUIC Initial patterns (such as ``ACTIVE_DISCORD_UDP.bin`` =
+    ``steamcommunity.com`` and ``ACTIVE_GAME_UDP.bin`` = ``4pda.to``) MUST be transmitted
+    byte-for-byte intact without mutating the DCID — in RFC 9001 the Initial packet is
+    AEAD-encrypted using the DCID as HKDF salt, so altering the DCID breaks DPI SNI
+    decryption of the whitelisted decoy domain.
+    """
     real_payload = bytes(packet.payload)
     layout = parse_udp_layout(bytes(packet.raw), len(real_payload))
     repeat_count = max(1, int(repeats))
@@ -314,12 +313,11 @@ def apply_udp_fake_strategy(
             and idx >= repeat_count - 2
         )
         if use_alt:
-            base_payload = alt_fake_payload_pattern
+            fake_payload = alt_fake_payload_pattern
         elif fake_payload_pattern is not None:
-            base_payload = fake_payload_pattern
+            fake_payload = fake_payload_pattern
         else:
-            base_payload = build_fake_quic_initial() if kind == "quic" else build_fake_discord_udp()
-        fake_payload = _randomize_quic_dcid(base_payload)
+            fake_payload = build_fake_quic_initial() if kind == "quic" else build_fake_discord_udp()
         last_fake_len = len(fake_payload)
         fake_pkt = build_udp_packet(
             packet,
@@ -327,6 +325,7 @@ def apply_udp_fake_strategy(
             fake_payload,
             ip_id_delta=idx + 1,
             ttl=ttl,
+            recalculate_checksums=False,
             packet_factory=packet_factory,
         )
         win_divert.send(fake_pkt, recalculate_checksum=True)

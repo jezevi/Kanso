@@ -1,69 +1,72 @@
-"""Minimalist glassmorphism desktop UI for OpenGate using pywebview (EdgeChromium)."""
+"""Kanso desktop application — resizable EdgeChromium window («Бланк») + Win32 tray."""
 
 from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wintypes
-import sys
-import tempfile
-import traceback
+import os
 from pathlib import Path
+import signal
+import sys
+import threading
 from typing import Any
 
-APP_DIR = Path(__file__).resolve().parent
-if str(APP_DIR) not in sys.path:
-    sys.path.insert(0, str(APP_DIR))
+from engine import BypassEngine
+import main as core_main
+from paths import ensure_writable_config, get_bundle_dir, get_ui_index, is_frozen
+from tray import WindowsTrayIcon, get_autostart_enabled, set_autostart_enabled
 
-from engine import BypassEngine  # noqa: E402
-from main import is_admin_windows  # noqa: E402
-from paths import ensure_writable_config, get_app_dir, get_ui_index, is_frozen  # noqa: E402
-from tray import WindowsTrayIcon, get_autostart_enabled, set_autostart_enabled  # noqa: E402
-
-_SINGLE_INSTANCE_MUTEX = "Local\\OpenGateSingleInstance"
+_SINGLE_INSTANCE_MUTEX = "Local\\KansoSingleInstance"
 _ERROR_ALREADY_EXISTS = 183
+_DWMWA_WINDOW_CORNER_PREFERENCE = 33
+_DWMWCP_DONOTROUND = 1
+_WM_SETICON = 0x0080
+_ICON_SMALL = 0
+_ICON_BIG = 1
+_IMAGE_ICON = 1
+_LR_LOADFROMFILE = 0x0010
+_LR_DEFAULTSIZE = 0x0040
 
 
-def _show_error(message: str) -> None:
-    if sys.platform == "win32":
-        user32 = ctypes.windll.user32
-        user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
-        user32.MessageBoxW.restype = ctypes.c_int
-        user32.MessageBoxW(None, message, "OpenGate — Ошибка запуска", 0x10)
+def _build_launch_command(*, minimized: bool = False) -> str:
+    """Build command line used by Task Scheduler autostart."""
+    flag = " --minimized" if minimized else ""
+    if is_frozen():
+        return f'"{Path(sys.executable).resolve()}"{flag}'
+    gui_script = Path(__file__).resolve()
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    interp = pyw if pyw.is_file() else Path(sys.executable)
+    return f'"{interp}" "{gui_script}"{flag}'
 
 
-def _acquire_single_instance_mutex(name: str = _SINGLE_INSTANCE_MUTEX) -> int | None:
-    """Acquire a Windows mutex so only one OpenGate instance runs at a time.
-
-    Returns the mutex handle on success, or ``None`` if another instance is already running
-    (bringing its existing window to the foreground when possible).
-    """
+def _acquire_single_instance_mutex() -> int | None:
+    """Acquire per-user named mutex; focus existing Kanso window if already running."""
     if sys.platform != "win32":
         return 1
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32 = ctypes.windll.kernel32
     k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
     k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.GetLastError.argtypes = []
+    k32.GetLastError.restype = wintypes.DWORD
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
 
-    handle = k32.CreateMutexW(None, False, name)
+    handle = k32.CreateMutexW(None, False, _SINGLE_INSTANCE_MUTEX)
     if not handle:
-        return 1  # Do not block startup if mutex API fails unexpectedly
-    if ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
+        return 1
+    if k32.GetLastError() == _ERROR_ALREADY_EXISTS:
+        u32 = ctypes.windll.user32
+        u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u32.FindWindowW.restype = wintypes.HWND
+        u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.ShowWindow.restype = wintypes.BOOL
+        u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u32.SetForegroundWindow.restype = wintypes.BOOL
+        hwnd = u32.FindWindowW(None, "Kanso")
+        if hwnd:
+            u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            u32.SetForegroundWindow(hwnd)
         k32.CloseHandle(handle)
-        try:
-            user32 = ctypes.windll.user32
-            user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-            user32.FindWindowW.restype = wintypes.HWND
-            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-            user32.ShowWindow.restype = wintypes.BOOL
-            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-            user32.SetForegroundWindow.restype = wintypes.BOOL
-            existing = user32.FindWindowW(None, "OpenGate")
-            if existing:
-                user32.ShowWindow(existing, 9)  # SW_RESTORE
-                user32.SetForegroundWindow(existing)
-        except Exception:
-            pass
         return None
     return int(handle)
 
@@ -75,26 +78,15 @@ def _release_single_instance_mutex(handle: int | None) -> None:
         k32 = ctypes.windll.kernel32
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
         k32.CloseHandle.restype = wintypes.BOOL
-        k32.CloseHandle(handle)
+        k32.CloseHandle(wintypes.HANDLE(handle))
     except Exception:
         pass
 
 
-def elevate_if_needed() -> bool:
-    """Prompt UAC elevation on Windows if not running as Administrator."""
-    if sys.platform != "win32" or is_admin_windows():
+def _relaunch_as_admin() -> bool:
+    """Trigger UAC elevation for Kanso (x64-safe ctypes signature)."""
+    if sys.platform != "win32":
         return False
-
-    work_dir = str(get_app_dir())
-    if is_frozen():
-        params = " ".join(f'"{arg}"' for arg in sys.argv[1:])
-        target_exe = sys.executable
-    else:
-        params = " ".join(f'"{arg}"' for arg in [str(Path(__file__).resolve()), *sys.argv[1:]])
-        exe = Path(sys.executable)
-        pythonw = exe.with_name("pythonw.exe")
-        target_exe = str(pythonw if pythonw.is_file() else exe)
-
     shell32 = ctypes.windll.shell32
     shell32.ShellExecuteW.argtypes = [
         wintypes.HWND,
@@ -105,119 +97,195 @@ def elevate_if_needed() -> bool:
         ctypes.c_int,
     ]
     shell32.ShellExecuteW.restype = ctypes.c_void_p
-    rc = shell32.ShellExecuteW(None, "runas", target_exe, params, work_dir, 1)
-    return int(rc or 0) > 32
 
-
-def _build_launch_command() -> str:
-    """Build the command string used for Task Scheduler logon autostart."""
     if is_frozen():
-        return f'"{sys.executable}"'
-    exe = Path(sys.executable)
-    pythonw = exe.with_name("pythonw.exe")
-    runner = str(pythonw if pythonw.is_file() else exe)
-    return f'"{runner}" "{Path(__file__).resolve()}"'
+        exe = str(Path(sys.executable).resolve())
+        params = " ".join(f'"{a}"' for a in sys.argv[1:])
+    else:
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        exe = str(pyw if pyw.is_file() else Path(sys.executable))
+        extra = " ".join(f'"{a}"' for a in sys.argv[1:])
+        params = f'"{Path(__file__).resolve()}" {extra}'.strip()
+
+    rc = shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
+    return bool(rc and int(rc) > 32)
+
+
+def _apply_win11_window_styles(title: str = "Kanso", icon_path: Path | None = None) -> None:
+    """Force crisp 0px editorial corners (DWMWCP_DONOTROUND) and attach Kanso icon."""
+    if sys.platform != "win32":
+        return
+    try:
+        u32 = ctypes.windll.user32
+        u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u32.FindWindowW.restype = wintypes.HWND
+        hwnd = u32.FindWindowW(None, title)
+        if not hwnd:
+            return
+        try:
+            dwm = ctypes.windll.dwmapi
+            dwm.DwmSetWindowAttribute.argtypes = [
+                wintypes.HWND,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            dwm.DwmSetWindowAttribute.restype = ctypes.c_long
+            pref = wintypes.DWORD(_DWMWCP_DONOTROUND)
+            dwm.DwmSetWindowAttribute(
+                hwnd, _DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(pref), ctypes.sizeof(pref)
+            )
+        except Exception:
+            pass
+        if icon_path is not None and icon_path.is_file():
+            u32.LoadImageW.argtypes = [
+                wintypes.HINSTANCE,
+                wintypes.LPCWSTR,
+                wintypes.UINT,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            u32.LoadImageW.restype = wintypes.HANDLE
+            u32.SendMessageW.argtypes = [
+                wintypes.HWND,
+                wintypes.UINT,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
+            ]
+            u32.SendMessageW.restype = ctypes.c_ssize_t
+            h_big = u32.LoadImageW(None, str(icon_path), _IMAGE_ICON, 48, 48, _LR_LOADFROMFILE)
+            h_sm = u32.LoadImageW(None, str(icon_path), _IMAGE_ICON, 16, 16, _LR_LOADFROMFILE)
+            if h_big:
+                u32.SendMessageW(hwnd, _WM_SETICON, _ICON_BIG, h_big)
+            if h_sm:
+                u32.SendMessageW(hwnd, _WM_SETICON, _ICON_SMALL, h_sm)
+    except Exception:
+        pass
 
 
 class DesktopBridge:
-    """JavaScript <-> Python API exposed to the pywebview frontend."""
+    """JS-to-Python API exposed to pywebview (also aliased as KansoApi)."""
 
     def __init__(self, engine: BypassEngine, *, check_autostart: bool = True) -> None:
         self._engine = engine
         self._window: Any = None
         self._tray: WindowsTrayIcon | None = None
+        self._exit_lock = threading.Lock()
         self._exiting = False
-        self._quit_done = False
-        self._autostart = get_autostart_enabled() if check_autostart else False
+        # Cache autostart state so 1-second UI polls NEVER spawn schtasks.exe!
+        self._autostart_cached: bool = get_autostart_enabled() if check_autostart else False
 
-    def attach_window(self, window: Any, tray: WindowsTrayIcon | None = None) -> None:
+    def attach(self, window: Any, tray: WindowsTrayIcon | None = None) -> None:
         self._window = window
         self._tray = tray
-        if tray is not None:
-            self._engine.set_on_state_change(tray.update_tooltip)
 
-    def _with_bridge_state(self, state: dict[str, Any]) -> dict[str, Any]:
-        state["autostart"] = self._autostart
-        if self._tray is not None:
-            self._tray.update_tooltip(bool(state.get("running")))
+    attach_window = attach
+
+    def _enrich_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        state["autostart"] = self._autostart_cached
         return state
 
     def get_state(self) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.get_state())
+        return self._enrich_state(self._engine.get_state())
 
     def start(self) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.start())
+        return self._enrich_state(self._engine.start())
 
     def stop(self) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.stop())
+        return self._enrich_state(self._engine.stop())
 
     def set_strategy(self, strategy: str) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.update_settings(strategy=strategy))
-
-    def set_services(self, services: dict[str, bool]) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.update_settings(services=services))
+        return self._enrich_state(self._engine.update_settings(strategy=str(strategy)))
 
     def set_udp(self, enabled: bool) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.update_settings(udp_enabled=enabled))
+        return self._enrich_state(self._engine.update_settings(udp_enabled=bool(enabled)))
 
-    def set_quic_drop(self, drop_quic: bool) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.update_settings(quic_drop=drop_quic))
+    def set_quic_drop(self, enabled: bool) -> dict[str, Any]:
+        return self._enrich_state(self._engine.update_settings(quic_drop=bool(enabled)))
+
+    def set_game_mode(self, enabled: bool) -> dict[str, Any]:
+        return self._enrich_state(self._engine.update_settings(game_mode=bool(enabled)))
+
+    def set_services(self, services: dict[str, bool]) -> dict[str, Any]:
+        return self._enrich_state(self._engine.update_settings(services=services))
 
     def set_anticheat_auto_pause(self, enabled: bool) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.update_settings(auto_pause_anticheat=enabled))
+        return self._enrich_state(
+            self._engine.update_settings(auto_pause_anticheat=bool(enabled))
+        )
 
     def set_ru_bypass_protect(self, enabled: bool) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.update_settings(ru_bypass_protect=enabled))
-
-    def set_custom_domains(self, domains: list[str]) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.update_settings(custom_domains=domains))
-
-    def set_excluded_processes(self, processes: list[str]) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.update_settings(excluded_processes=processes))
-
-    def set_lists(self, custom_domains: list[str], excluded_processes: list[str]) -> dict[str, Any]:
-        """Update both custom domains and excluded processes in a single engine reload."""
-        return self._with_bridge_state(
-            self._engine.update_settings(
-                custom_domains=custom_domains,
-                excluded_processes=excluded_processes,
-            )
+        return self._enrich_state(
+            self._engine.update_settings(ru_bypass_protect=bool(enabled))
         )
 
     def set_minimize_to_tray(self, enabled: bool) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.update_settings(minimize_to_tray=enabled))
+        return self._enrich_state(
+            self._engine.update_settings(minimize_to_tray=bool(enabled))
+        )
 
-    def set_autostart(self, enabled: bool) -> dict[str, Any]:
-        ok, msg = set_autostart_enabled(bool(enabled), _build_launch_command())
-        if ok:
-            self._autostart = bool(enabled)
-        state = self._engine.get_state()
-        state["last_autotune"] = msg
-        return self._with_bridge_state(state)
-
-    def run_diagnostics(self) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.run_diagnostics())
-
-    def fix_system_proxy(self) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.fix_system_proxy())
-
-    def test_tg_worker(self, worker_host: str) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.test_tg_worker(worker_host))
+    def set_lists(
+        self, custom_domains: list[str], excluded_processes: list[str]
+    ) -> dict[str, Any]:
+        return self._enrich_state(
+            self._engine.update_settings(
+                custom_domains=custom_domains, excluded_processes=excluded_processes
+            )
+        )
 
     def set_tg_ws_enabled(self, enabled: bool) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.update_settings(tg_ws_enabled=enabled))
+        return self._enrich_state(self._engine.update_settings(tg_ws_enabled=bool(enabled)))
 
-    def clear_logs(self) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.clear_logs())
-
-    def auto_tune(self) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.auto_tune())
-
-    def update_registry(self) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.update_registry())
+    def set_autostart(self, enabled: bool) -> dict[str, Any]:
+        ok, msg = set_autostart_enabled(bool(enabled), _build_launch_command(minimized=True))
+        if ok:
+            self._autostart_cached = bool(enabled)
+            self._engine._logger.info(msg)
+        else:
+            self._autostart_cached = get_autostart_enabled()
+            self._engine._last_error = msg
+            self._engine._logger.warning(msg)
+        st = self.get_state()
+        st["autostart_message"] = msg
+        return st
 
     def open_telegram_proxy(self) -> dict[str, Any]:
-        return self._with_bridge_state(self._engine.open_telegram_proxy())
+        return self._enrich_state(self._engine.open_telegram_proxy(launch_uri=True))
+
+    def run_diagnostics(self) -> dict[str, Any]:
+        return self._enrich_state(self._engine.run_diagnostics())
+
+    def fix_system_proxy(self) -> dict[str, Any]:
+        return self._enrich_state(self._engine.fix_system_proxy())
+
+    def test_tg_worker(self, raw_worker: str) -> dict[str, Any]:
+        return self._enrich_state(self._engine.test_tg_worker(str(raw_worker or "")))
+
+    def export_diagnostics(self, include_private: bool = False) -> dict[str, Any]:
+        return self._engine.export_diagnostics(include_private=bool(include_private))
+
+    def auto_tune(self) -> dict[str, Any]:
+        return self._enrich_state(self._engine.auto_tune())
+
+    def update_registry(self) -> dict[str, Any]:
+        return self._enrich_state(self._engine.update_registry())
+
+    def clear_logs(self) -> dict[str, Any]:
+        return self._enrich_state(self._engine.clear_logs())
+
+    def relaunch_as_admin(self) -> bool:
+        if _relaunch_as_admin():
+            self.quit_app()
+            return True
+        return False
+
+    def minimize(self) -> None:
+        if self._window is not None:
+            try:
+                self._window.minimize()
+            except Exception:
+                pass
 
     def show_window(self) -> None:
         if self._window is not None:
@@ -227,174 +295,129 @@ class DesktopBridge:
             except Exception:
                 pass
 
-    def toggle_running(self) -> None:
-        st = self._engine.get_state()
-        if st.get("running"):
-            self.stop()
-        else:
-            self.start()
-
-    def minimize(self) -> None:
-        if self._window is not None:
-            self._window.minimize()
-
     def close(self) -> None:
-        st = self._engine.get_state()
-        if self._tray is not None and bool(st.get("minimize_to_tray", True)) and not self._exiting:
-            if self._window is not None:
-                try:
-                    self._window.hide()
-                    return
-                except Exception:
-                    pass
+        raw = self._engine._read_raw_config_ro()
+        if bool(raw.get("minimize_to_tray", True)) and self._window is not None:
+            try:
+                self._window.hide()
+                return
+            except Exception:
+                pass
         self.quit_app()
 
     def quit_app(self) -> None:
-        if self._quit_done:
-            return
-        self._quit_done = True
-        self._exiting = True
-        self._engine.set_on_state_change(None)
-        self._engine.stop()
-        if self._tray is not None:
-            self._tray.stop()
-        if self._window is not None:
+        with self._exit_lock:
+            if self._exiting:
+                return
+            self._exiting = True
+        try:
+            self._engine.shutdown()
+        finally:
             try:
-                self._window.destroy()
-            except Exception:
-                pass
+                if self._tray is not None:
+                    self._tray.stop()
+            finally:
+                if self._window is not None:
+                    try:
+                        self._window.destroy()
+                    except Exception:
+                        pass
 
 
-def _apply_win11_rounded_frame(window: Any, icon_path: Path | None = None) -> None:
-    """Apply native Windows 11 DWM rounded corners, ink border, and taskbar icons."""
-    if sys.platform != "win32":
-        return
-    try:
-        hwnd = int(window.native.Handle.ToInt64())
-        dwmapi = ctypes.windll.dwmapi
-        dwmapi.DwmSetWindowAttribute.argtypes = [
-            wintypes.HWND,
-            wintypes.DWORD,
-            ctypes.c_void_p,
-            wintypes.DWORD,
-        ]
-        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
-        dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(ctypes.c_int(2)), 4)
-        dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(ctypes.c_int(0x00111111)), 4)
-        if icon_path is not None and icon_path.is_file():
-            user32 = ctypes.windll.user32
-            user32.LoadImageW.argtypes = [
-                wintypes.HINSTANCE,
-                wintypes.LPCWSTR,
-                wintypes.UINT,
-                ctypes.c_int,
-                ctypes.c_int,
-                wintypes.UINT,
-            ]
-            user32.LoadImageW.restype = wintypes.HANDLE
-            user32.SendMessageW.argtypes = [
-                wintypes.HWND,
-                wintypes.UINT,
-                wintypes.WPARAM,
-                wintypes.LPARAM,
-            ]
-            user32.SendMessageW.restype = ctypes.c_ssize_t
-            hicon_sm = user32.LoadImageW(None, str(icon_path), 1, 16, 16, 0x00000010)
-            hicon_lg = user32.LoadImageW(None, str(icon_path), 1, 48, 48, 0x00000010)
-            if hicon_sm:
-                user32.SendMessageW(hwnd, 0x0080, 0, hicon_sm)
-            if hicon_lg:
-                user32.SendMessageW(hwnd, 0x0080, 1, hicon_lg)
-    except Exception:
-        pass
+KansoApi = DesktopBridge
 
 
 def run_gui() -> int:
-    """Launch the glassmorphism desktop window."""
-    mutex_handle: int | None = None
-    try:
-        if "--no-elevate" not in sys.argv and elevate_if_needed():
+    start_minimized = "--minimized" in sys.argv[1:]
+    if sys.platform == "win32" and not core_main.is_admin_windows() and "--no-elevate" not in sys.argv[1:]:
+        if _relaunch_as_admin():
             return 0
 
-        mutex_handle = _acquire_single_instance_mutex()
-        if mutex_handle is None:
-            return 0
-
-        try:
-            import webview
-        except ImportError:
-            _show_error("Не установлен пакет pywebview.\nВыполните: pip install -r requirements.txt")
-            return 1
-
-        cfg_path = ensure_writable_config()
-        ui_index = get_ui_index()
-        engine = BypassEngine(cfg_path)
-        bridge = DesktopBridge(engine)
-
-        window = webview.create_window(
-            title="OpenGate",
-            url=ui_index.as_uri(),
-            js_api=bridge,
-            width=428,
-            height=824,
-            resizable=False,
-            frameless=True,
-            transparent=False,
-            shadow=True,
-            background_color="#faf7f0",
-            easy_drag=False,
-        )
-        icon_file = ui_index.parent / "opengate.ico"
-        active_icon_file = ui_index.parent / "opengate_active.ico"
-        tray = WindowsTrayIcon(
-            icon_path=icon_file,
-            active_icon_path=active_icon_file,
-            on_show=bridge.show_window,
-            on_toggle=bridge.toggle_running,
-            on_exit=bridge.quit_app,
-            is_running=lambda: bool(engine.get_state().get("running")),
-        )
-        tray.start()
-        bridge.attach_window(window, tray=tray)
-
-        def on_shown() -> None:
-            _apply_win11_rounded_frame(window, icon_path=icon_file)
-
-        def on_closing() -> bool:
-            if not bridge._exiting:
-                st = engine.get_state()
-                if bool(st.get("minimize_to_tray", True)):
-                    try:
-                        window.hide()
-                        return False
-                    except Exception:
-                        pass
-            return True
-
-        def on_closed() -> None:
-            bridge.quit_app()
-
-        window.events.shown += on_shown
-        window.events.closing += on_closing
-        window.events.closed += on_closed
-        webview.start(gui="edgechromium")
-        bridge.quit_app()
+    mutex_handle = _acquire_single_instance_mutex()
+    if mutex_handle is None:
         return 0
-    except Exception as exc:
-        tb = traceback.format_exc()
-        err_log = get_app_dir() / "gui_error.log"
-        try:
-            err_log.write_text(tb, encoding="utf-8")
-        except OSError:
-            err_log = Path(tempfile.gettempdir()) / "opengate_gui_error.log"
-            try:
-                err_log.write_text(tb, encoding="utf-8")
-            except OSError:
-                pass
-        _show_error(f"{exc}\n\nПодробности сохранены в:\n{err_log}")
-        return 1
+
+    try:
+        return _run_window(start_minimized=start_minimized)
     finally:
         _release_single_instance_mutex(mutex_handle)
+
+
+def _run_window(*, start_minimized: bool = False) -> int:
+    import webview
+
+    config_path = ensure_writable_config("config.json")
+    engine = BypassEngine(config_path)
+    try:
+        return _serve_window(webview, engine, start_minimized=start_minimized)
+    finally:
+        engine.shutdown()
+
+
+def _serve_window(webview: Any, engine: BypassEngine, *, start_minimized: bool = False) -> int:
+    api = DesktopBridge(engine)
+
+    def _on_signal(_sig: int, _frame: Any) -> None:
+        api.quit_app()
+
+    try:
+        signal.signal(signal.SIGINT, _on_signal)
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, _on_signal)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, _on_signal)
+    except ValueError:
+        pass
+
+    bundle_ui = get_bundle_dir() / "ui"
+    icon_idle = bundle_ui / "kanso.ico"
+    icon_active = bundle_ui / "kanso_active.ico"
+    if not icon_idle.is_file():
+        icon_idle = bundle_ui / "opengate.ico"
+    if not icon_active.is_file():
+        icon_active = icon_idle
+
+    tray = WindowsTrayIcon(
+        icon_path=icon_idle,
+        active_icon_path=icon_active,
+        on_show=api.show_window,
+        on_toggle=lambda: engine.stop() if engine.is_running else engine.start(),
+        on_exit=api.quit_app,
+        is_running=lambda: engine.is_running,
+        on_resume=lambda: engine.on_network_change("пробуждение Windows"),
+    )
+    engine.set_on_state_change(tray.update_tooltip)
+
+    window = webview.create_window(
+        title="Kanso",
+        url=get_ui_index().as_uri(),
+        js_api=api,
+        width=440,
+        height=640,
+        min_size=(400, 420),
+        resizable=True,
+        frameless=True,
+        easy_drag=False,
+        hidden=start_minimized,
+        background_color="#f4f1ea",
+    )
+    api.attach(window, tray)
+
+    def _on_started() -> None:
+        _apply_win11_window_styles("Kanso", icon_idle)
+        tray.start()
+        if start_minimized:
+            threading.Thread(target=engine.start, daemon=True).start()
+
+    try:
+        webview.start(
+            func=_on_started,
+            gui="edgechromium" if sys.platform == "win32" else None,
+            debug=False,
+        )
+    finally:
+        tray.stop()
+    return 0
 
 
 if __name__ == "__main__":

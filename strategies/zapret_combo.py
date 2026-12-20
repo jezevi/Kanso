@@ -34,11 +34,14 @@ def _build_seqovl_prefix(
     fake_sni: str,
     session_id: bytes,
     pattern: bytes | None,
+    payload_override: bytes | None = None,
 ) -> bytes:
     """Return ``seqovl`` bytes of decoy pattern (repeating or padding if needed)."""
     if seqovl <= 0:
         return b""
-    if pattern:
+    if payload_override:
+        base = payload_override
+    elif pattern:
         base = patch_tls_client_hello(pattern, session_id=session_id)
     else:
         base = build_fake_client_hello(
@@ -83,6 +86,7 @@ def apply_zapret_combo_strategy(
     """
     payload = bytes(packet.payload)
     orig_seq = int(packet.tcp.seq_num)
+    layout = parse_tcp_layout(bytes(packet.raw), len(payload))
 
     fake_res = send_fake_packet(
         win_divert,
@@ -97,6 +101,7 @@ def apply_zapret_combo_strategy(
         ip_id_zero=ip_id_zero,
         fake_tls_pattern=fake_tls_pattern,
         fake_payload_override=fake_payload_override,
+        layout=layout,
         packet_factory=packet_factory,
     )
 
@@ -111,7 +116,6 @@ def apply_zapret_combo_strategy(
         )
 
     pos = max(1, min(split_pos, len(payload) - 1))
-    layout = parse_tcp_layout(bytes(packet.raw), len(payload))
 
     chunk1 = payload[:pos]
     remaining = payload[pos:]
@@ -122,6 +126,7 @@ def apply_zapret_combo_strategy(
         fake_sni=fake_sni,
         session_id=session_id,
         pattern=seqovl_pattern or fake_tls_pattern,
+        payload_override=fake_payload_override,
     )
 
     seg1_seq = (orig_seq - len(ovl_bytes)) & 0xFFFFFFFF
@@ -134,6 +139,7 @@ def apply_zapret_combo_strategy(
         ip_id_delta=0,
         ip_id_zero=ip_id_zero,
         clear_psh=True,
+        recalculate_checksums=False,
         packet_factory=packet_factory,
     )
 
@@ -154,6 +160,7 @@ def apply_zapret_combo_strategy(
             ip_id_delta=0 if ip_id_zero else idx + 1,
             ip_id_zero=ip_id_zero,
             clear_psh=(idx < len(tail_chunks) - 1),
+            recalculate_checksums=False,
             packet_factory=packet_factory,
         )
         for idx, (seg_seq, seg_data) in enumerate(tail_chunks)
