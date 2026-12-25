@@ -700,6 +700,307 @@ class TestKansoHardening(unittest.TestCase):
             finally:
                 eng.shutdown()
 
+    def test_v224_worker_saved_only_after_successful_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(__file__).resolve().parent.parent
+            cfg_path = Path(td) / "config.json"
+            raw_cfg = json.loads((repo / "config.json").read_text(encoding="utf-8-sig"))
+            raw_cfg["tg_ws_worker"] = "working.workers.dev"
+            cfg_path.write_text(json.dumps(raw_cfg), encoding="utf-8")
+            eng = BypassEngine(cfg_path)
+            try:
+                with patch("engine.check_tg_worker", return_value=(False, "Worker timeout")):
+                    st_fail = eng.test_tg_worker("https://broken.workers.dev/")
+                self.assertFalse(st_fail["worker_ok"])
+                self.assertEqual(st_fail["tg_ws_worker"], "working.workers.dev")
+                saved_after_fail = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved_after_fail["tg_ws_worker"], "working.workers.dev")
+
+                with patch("engine.check_tg_worker", return_value=(True, "Worker OK")):
+                    st_ok = eng.test_tg_worker("https://new-good.workers.dev/")
+                self.assertTrue(st_ok["worker_ok"])
+                self.assertEqual(st_ok["tg_ws_worker"], "new-good.workers.dev")
+
+                st_clear = eng.test_tg_worker("")
+                self.assertTrue(st_clear["worker_ok"])
+                self.assertEqual(st_clear["tg_ws_worker"], "")
+            finally:
+                eng.shutdown()
+
+    def test_v224_tg_tcp_fallback_blocked_by_default_and_configurable(self) -> None:
+        import tg_ws_bridge
+
+        def _fake_socks_client() -> tuple[socket.socket, socket.socket]:
+            s_srv, s_cli = socket.socketpair()
+            return s_srv, s_cli
+
+        # Default: allow_tcp_fallback=False must NOT invoke _pump_tcp
+        bridge_default = tg_ws_bridge.TelegramWsBridge(port=0)
+        srv_sock, cli_sock = _fake_socks_client()
+        try:
+            with (
+                patch.object(bridge_default, "_socks5_handshake", return_value=("149.154.167.50", 443)),
+                patch.object(bridge_default, "_connect_ws", side_effect=ConnectionError("wss down")),
+                patch.object(bridge_default, "_pump_tcp") as mock_tcp,
+            ):
+                cli_sock.sendall(b"\x16\x03\x01\x00\x05" + b"X" * 64)
+                bridge_default._handle_client(srv_sock)
+                mock_tcp.assert_not_called()
+        finally:
+            cli_sock.close()
+
+        # Opt-in: allow_tcp_fallback=True invokes _pump_tcp on allowed Telegram DC
+        bridge_opt_in = tg_ws_bridge.TelegramWsBridge(port=0, allow_tcp_fallback=True)
+        srv_sock2, cli_sock2 = _fake_socks_client()
+        try:
+            with (
+                patch.object(bridge_opt_in, "_socks5_handshake", return_value=("149.154.167.50", 443)),
+                patch.object(bridge_opt_in, "_connect_ws", side_effect=ConnectionError("wss down")),
+                patch.object(bridge_opt_in, "_pump_tcp") as mock_tcp2,
+            ):
+                cli_sock2.sendall(b"\x16\x03\x01\x00\x05" + b"X" * 64)
+                bridge_opt_in._handle_client(srv_sock2)
+                mock_tcp2.assert_called_once()
+        finally:
+            cli_sock2.close()
+
+    def test_v224_cli_main_respects_shared_single_instance_mutex(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(__file__).resolve().parent.parent
+            cfg_path = Path(td) / "config.json"
+            raw_cfg = json.loads((repo / "config.json").read_text(encoding="utf-8-sig"))
+            raw_cfg["log_file"] = ""
+            cfg_path.write_text(json.dumps(raw_cfg), encoding="utf-8")
+            with (
+                patch.object(core_main, "_acquire_cli_single_instance_mutex", return_value=None),
+                patch.object(core_main, "run_proxy") as mock_run,
+            ):
+                rc = core_main.main(["-c", str(cfg_path)])
+            self.assertEqual(rc, 1)
+            mock_run.assert_not_called()
+
+    def test_v224_autostart_repair_if_stale(self) -> None:
+        import types
+        import tray as app_tray
+
+        with tempfile.TemporaryDirectory() as td:
+            existing_exe = Path(td) / "Kanso.exe"
+            existing_exe.write_bytes(b"MZ")
+            missing_exe = Path(td) / "MovedAway" / "Kanso.exe"
+            xml_missing = (
+                '<?xml version="1.0" encoding="UTF-16"?>'
+                '<Task><Actions><Exec>'
+                f'<Command>"{missing_exe}"</Command>'
+                '</Exec></Actions></Task>'
+            ).encode("utf-16")
+            xml_valid = (
+                '<?xml version="1.0" encoding="UTF-16"?>'
+                '<Task><Actions><Exec>'
+                f'<Command>"{existing_exe}"</Command>'
+                '</Exec></Actions></Task>'
+            ).encode("utf-16")
+
+            fake_ok_missing = types.SimpleNamespace(returncode=0, stdout=xml_missing, stderr=b"")
+            fake_ok_valid = types.SimpleNamespace(returncode=0, stdout=xml_valid, stderr=b"")
+
+            with (
+                patch.object(app_tray.sys, "platform", "win32"),
+                patch.object(app_tray, "_scheduler_path", return_value="schtasks.exe"),
+                patch.object(app_tray.subprocess, "run", return_value=fake_ok_missing),
+                patch.object(app_tray, "set_autostart_enabled", return_value=(True, "ok")) as mock_set,
+            ):
+                repaired, _ = app_tray.repair_autostart_if_stale(f'"{existing_exe}" --minimized')
+            self.assertTrue(repaired)
+            mock_set.assert_called_once_with(True, f'"{existing_exe}" --minimized')
+
+            with (
+                patch.object(app_tray.sys, "platform", "win32"),
+                patch.object(app_tray, "_scheduler_path", return_value="schtasks.exe"),
+                patch.object(app_tray.subprocess, "run", return_value=fake_ok_valid),
+                patch.object(app_tray, "set_autostart_enabled", return_value=(True, "ok")) as mock_set2,
+            ):
+                repaired2, _ = app_tray.repair_autostart_if_stale(f'"{existing_exe}" --minimized')
+            self.assertFalse(repaired2)
+            mock_set2.assert_not_called()
+
+    def test_v224_rkn_download_backup_user_agent_and_custom_domains_preserved(self) -> None:
+        import autotune as app_autotune
+
+        seen_ua: list[str] = []
+        body_lines = "\n".join(f"blocked{i}.example" for i in range(120)).encode("utf-8")
+
+        class _FakeResp:
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                pass
+
+            def read(self, limit: int = -1) -> bytes:
+                return body_lines if limit < 0 else body_lines[:limit]
+
+        def _fake_urlopen(req: object, timeout: float = 8.0) -> _FakeResp:
+            seen_ua.append(req.get_header("User-agent"))  # type: ignore[attr-defined]
+            return _FakeResp()
+
+        with tempfile.TemporaryDirectory() as td:
+            lists_dir = Path(td) / "lists"
+            lists_dir.mkdir()
+            out_file = lists_dir / "rkn_domains.txt"
+            out_file.write_text("old.example\n", encoding="utf-8")
+
+            with patch.object(app_autotune.urllib.request, "urlopen", side_effect=_fake_urlopen):
+                ok, count, _ = app_autotune.download_rkn_registry(lists_dir, urls=("https://example.invalid/list",))
+            self.assertTrue(ok)
+            self.assertEqual(count, 120)
+            self.assertEqual(seen_ua, ["Kanso/2.3.0"])
+            self.assertEqual((lists_dir / "rkn_domains.txt.bak").read_text(encoding="utf-8"), "old.example\n")
+
+            # Verify custom_domains survives settings update
+            repo = Path(__file__).resolve().parent.parent
+            cfg_path = Path(td) / "config.json"
+            raw_cfg = json.loads((repo / "config.json").read_text(encoding="utf-8-sig"))
+            raw_cfg["custom_domains"] = ["my-custom-site.org"]
+            cfg_path.write_text(json.dumps(raw_cfg), encoding="utf-8")
+            eng = BypassEngine(cfg_path)
+            try:
+                eng.update_settings(tg_ws_allow_tcp_fallback=True)
+                st = eng.get_state()
+                self.assertEqual(st["custom_domains"], ["my-custom-site.org"])
+                self.assertTrue(st["tg_ws_allow_tcp_fallback"])
+            finally:
+                eng.shutdown()
+
+    def test_v224_tg_dc_fallbacks_and_startup_proxy_notice(self) -> None:
+        import tg_ws_bridge
+
+        # DC1, DC3, DC5 MUST NOT try DC2/DC4 gateway 149.154.167.220 (TLS cert mismatch)
+        for dc in (1, 3, 5):
+            self.assertNotIn("149.154.167.220", tg_ws_bridge._DC_WS_FALLBACK_IPS[dc])
+        for dc in (2, 4):
+            self.assertIn("149.154.167.220", tg_ws_bridge._DC_WS_FALLBACK_IPS[dc])
+        self.assertNotIn("149.154.175.205", tg_ws_bridge._DC_WS_FALLBACK_IPS[5])
+
+        # Bridge logs system-proxy warning immediately on start (before first TG client connects)
+        bridge = tg_ws_bridge.TelegramWsBridge(port=0)
+        with patch.object(bridge, "_log_system_proxy_notice_once") as mock_notice:
+            bridge.start()
+            try:
+                mock_notice.assert_called_once()
+                bridge.reset_network_state()
+                self.assertFalse(getattr(bridge, "_sys_proxy_checked", False))
+            finally:
+                bridge.stop()
+
+    def test_v230_version_game_profiles_discord_endpoint_and_blob_safety(self) -> None:
+        import engine as app_engine
+
+        self.assertEqual(app_engine.APP_VERSION, "2.3.0")
+        self.assertEqual(core_main._safe_bin_filename("../evil.bin"), "ACTIVE_DISCORD_UDP.bin")
+        self.assertEqual(core_main._safe_bin_filename("quic_initial_www_google_com.bin"), "quic_initial_www_google_com.bin")
+        blobs = core_main.list_discord_fake_blobs("bin")
+        self.assertIn("ACTIVE_DISCORD_UDP.bin", blobs)
+        self.assertNotIn("tls_clienthello_www_google_com.bin", blobs)
+
+        self.assertEqual(app_engine._describe_discord_endpoint("104.29.149.39:19298"), "Cloudflare (104.29.149.39:19298)")
+        self.assertEqual(app_engine._describe_discord_endpoint("35.217.53.23:50003"), "GCP (35.217.53.23:50003)")
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(__file__).resolve().parent.parent
+            cfg_path = Path(td) / "config.json"
+            cfg_path.write_text((repo / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+            eng = BypassEngine(cfg_path)
+            try:
+                st = eng.get_state()
+                self.assertEqual(st["version"], "2.3.0")
+                self.assertEqual(st["game_udp_profile"], "all")
+
+                st_fn = eng.update_settings(game_udp_profile="fortnite")
+                self.assertEqual(st_fn["game_udp_profile"], "fortnite")
+                raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(raw["udp"]["game_udp_port_ranges"], [[7777, 9999], [15000, 15999]])
+
+                st_src = eng.update_settings(game_udp_profile="source")
+                self.assertEqual(st_src["game_udp_profile"], "source")
+
+                with self.assertRaises(ValueError):
+                    eng.update_settings(game_udp_profile="unknown")
+
+                st_blob = eng.update_settings(discord_fake_blob="../bad.bin")
+                self.assertEqual(st_blob["discord_fake_blob"], "ACTIVE_DISCORD_UDP.bin")
+            finally:
+                eng.shutdown()
+
+    def test_v230_network_key_legacy_fallback_and_tg_dc_probe_and_updater(self) -> None:
+        import autotune as app_autotune
+        import diagnostics as app_diag
+        import tg_ws_bridge
+
+        # Legacy gw#ifindex profile still applies when new DNS-hashed key is not yet saved
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(__file__).resolve().parent.parent
+            cfg_path = Path(td) / "config.json"
+            cfg_path.write_text((repo / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+            prof_path = Path(td) / "network_profiles.json"
+            prof_path.write_text(
+                json.dumps({"192.168.1.1#7": {"name": "Legacy", "strategy": "split", "patch": {}}}),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(app_autotune, "_get_legacy_network_key", return_value="192.168.1.1#7"),
+                patch.object(app_autotune, "_get_network_dns_ipv6_signature", return_value="deadbeef"),
+            ):
+                self.assertEqual(app_autotune.get_network_key(), "192.168.1.1#7@deadbeef")
+                self.assertEqual(app_autotune.apply_saved_network_profile(cfg_path), "Legacy")
+
+        # probe_telegram_dcs reports DC1..DC5 cleanly
+        class _FakeWs:
+            def close(self) -> None:
+                pass
+
+        def _fake_connect(host: str, **kwargs: object) -> _FakeWs:
+            if host.startswith("kws2") or host.startswith("kws4"):
+                return _FakeWs()
+            raise OSError("timed out")
+
+        with patch.object(tg_ws_bridge.WebSocketClient, "connect", side_effect=_fake_connect):
+            res = tg_ws_bridge.probe_telegram_dcs(timeout=0.5)
+        self.assertEqual([r["dc"] for r in res], [1, 2, 3, 4, 5])
+        self.assertEqual([r["ok"] for r in res], [False, True, False, True, False])
+
+        # check_for_updates detects newer version and handles up-to-date
+        class _FakeResp:
+            def __init__(self, payload: dict[str, object]) -> None:
+                self._b = json.dumps(payload).encode("utf-8")
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                pass
+
+            def read(self, n: int = -1) -> bytes:
+                return self._b
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp({
+            "tag_name": "v2.4.0",
+            "html_url": "https://github.com/jezevi/Kanso/releases/tag/v2.4.0",
+            "assets": [{"name": "Kanso-Portable-Win64.zip", "size": 123, "digest": "sha256:abc"}],
+        })):
+            upd = app_diag.check_for_updates("2.3.0")
+        self.assertTrue(upd["ok"])
+        self.assertTrue(upd["has_update"])
+        self.assertEqual(upd["latest"], "2.4.0")
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp({
+            "tag_name": "v2.3.0",
+            "html_url": "https://github.com/jezevi/Kanso/releases/tag/v2.3.0",
+            "assets": [],
+        })):
+            upd_same = app_diag.check_for_updates("2.3.0")
+        self.assertTrue(upd_same["ok"])
+        self.assertFalse(upd_same["has_update"])
+
 
 if __name__ == "__main__":
     unittest.main()

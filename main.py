@@ -268,6 +268,7 @@ class AppConfig:
     udp_discord_cutoff: int = 0
     udp_game_repeats: int = 12
     udp_game_cutoff: int = 2
+    udp_discord_fake_blob: str = "ACTIVE_DISCORD_UDP.bin"
 
 
 GEO_BLOCKED_DOMAINS: frozenset[str] = frozenset(
@@ -433,6 +434,7 @@ def load_config(config_path: Path) -> AppConfig:
         udp_discord_cutoff=max(0, int(udp_cfg.get("discord_cutoff", 0))),
         udp_game_repeats=max(1, int(udp_cfg.get("game_repeats", 12))),
         udp_game_cutoff=max(1, int(udp_cfg.get("game_cutoff", 2))),
+        udp_discord_fake_blob=str(udp_cfg.get("discord_fake_blob", "ACTIVE_DISCORD_UDP.bin") or "ACTIVE_DISCORD_UDP.bin"),
     )
 
 
@@ -465,9 +467,49 @@ def load_game_ip_matchers(
     return all_matcher, excl_matcher
 
 
-def load_patterns(bin_dir: str, logger: logging.Logger | None = None) -> PatternStore:
+def _safe_bin_filename(name: str) -> str:
+    """Allow only simple single-segment .bin filenames inside bin/."""
+    import re
+
+    clean = str(name or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9._-]+\.bin", clean) and ".." not in clean:
+        return clean
+    return "ACTIVE_DISCORD_UDP.bin"
+
+
+def list_discord_fake_blobs(bin_dir: str = "bin") -> list[str]:
+    """Return available intact .bin decoy files (>= 64 B) for Discord Voice."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for base in get_bin_dirs(bin_dir):
+        if not base.is_dir():
+            continue
+        for entry in sorted(base.glob("*.bin")):
+            if not entry.is_file() or entry.name in seen:
+                continue
+            if entry.name == "tls_clienthello_www_google_com.bin":
+                continue
+            try:
+                if entry.stat().st_size >= 64:
+                    seen.add(entry.name)
+                    found.append(entry.name)
+            except OSError:
+                continue
+    if "ACTIVE_DISCORD_UDP.bin" in found:
+        found.remove("ACTIVE_DISCORD_UDP.bin")
+        found.insert(0, "ACTIVE_DISCORD_UDP.bin")
+    return found
+
+
+def load_patterns(
+    bin_dir: str,
+    logger: logging.Logger | None = None,
+    *,
+    discord_fake_blob: str = "ACTIVE_DISCORD_UDP.bin",
+) -> PatternStore:
     """Load zapret `.bin` decoy payloads from ``app/bin``, bundled ``bin``, then ``bin_dir``."""
     candidates = get_bin_dirs(bin_dir)
+    selected_discord_blob = _safe_bin_filename(discord_fake_blob)
 
     tls_google: bytes | None = None
     quic_google: bytes | None = None
@@ -481,6 +523,10 @@ def load_patterns(bin_dir: str, logger: logging.Logger | None = None) -> Pattern
         tls_google = tls_google or _read_optional_bin(base / "tls_clienthello_www_google_com.bin")
         quic_google = quic_google or _read_optional_bin(base / "quic_initial_www_google_com.bin")
         quic_google2 = quic_google2 or _read_optional_bin(base / "quic_initial_www_google_com_2.bin")
+        if discord_udp is None and selected_discord_blob != "ACTIVE_DISCORD_UDP.bin":
+            cand_blob = _read_optional_bin(base / selected_discord_blob)
+            if cand_blob is not None and len(cand_blob) >= 64:
+                discord_udp = cand_blob
         discord_udp = discord_udp or _read_optional_bin(base / "ACTIVE_DISCORD_UDP.bin")
         game_udp = game_udp or _read_optional_bin(base / "ACTIVE_GAME_UDP.bin")
 
@@ -922,6 +968,13 @@ def _handle_udp_packet(
         and is_payload_stun_or_voice
     )
     stun_or_voice = is_discord_port_stun or is_game_stun
+    if (
+        flow_tracker is not None
+        and is_discord_port_stun
+        and len(payload) == 74
+        and dst_addr
+    ):
+        flow_tracker.last_discord_endpoint = f"{dst_addr}:{dst_port}"
     # For unrelated payloads avoid both IP set lookups and port-range scans.
     game_udp = (
         config.game_mode
@@ -1660,13 +1713,61 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+_SINGLE_INSTANCE_MUTEX = "Local\\KansoSingleInstance"
+_ERROR_ALREADY_EXISTS = 183
+
+
+def _acquire_cli_single_instance_mutex() -> int | None:
+    """Acquire shared GUI+CLI per-user mutex so two Kanso engines never collide."""
+    if sys.platform != "win32":
+        return 1
+    import ctypes.wintypes as wintypes
+
+    k32 = ctypes.windll.kernel32
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.GetLastError.argtypes = []
+    k32.GetLastError.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    handle = k32.CreateMutexW(None, False, _SINGLE_INSTANCE_MUTEX)
+    if not handle:
+        return 1
+    if k32.GetLastError() == _ERROR_ALREADY_EXISTS:
+        k32.CloseHandle(handle)
+        return None
+    return int(handle)
+
+
+def _release_cli_single_instance_mutex(handle: int | None) -> None:
+    if sys.platform != "win32" or not handle or handle == 1:
+        return
+    try:
+        import ctypes.wintypes as wintypes
+
+        k32 = ctypes.windll.kernel32
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.CloseHandle(wintypes.HANDLE(handle))
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point."""
     args = parse_args(argv)
     config = load_config(args.config)
     log_path = resolve_safe_log_path(args.config.resolve().parent, config.log_file) if config.log_file else None
     logger = setup_logging(config.log_level, str(log_path) if log_path else None)
-    return run_proxy(config, logger)
+    mutex_handle = _acquire_cli_single_instance_mutex()
+    if mutex_handle is None:
+        logger.error("Kanso уже запущен (GUI или другой экземпляр CLI). Остановите его перед повторным запуском.")
+        return 1
+    try:
+        return run_proxy(config, logger)
+    finally:
+        _release_cli_single_instance_mutex(mutex_handle)
 
 
 if __name__ == "__main__":

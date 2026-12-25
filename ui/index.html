@@ -134,7 +134,7 @@
           <line x1="3.5" y1="12.5" x2="10.5" y2="1.5" stroke="#0F4C81" stroke-width="1.5"/>
         </svg>
         <span class="k-brand-name">Kanso</span>
-        <span id="app-version" class="k-brand-ver tabular">v2.2.3</span>
+        <span id="app-version" class="k-brand-ver tabular">v2.3.0</span>
       </div>
       <div id="titlebar-right" class="k-win-controls"></div>
     </header>
@@ -215,11 +215,13 @@
       quitConfirm: false, includePrivateExport: false, logFilter: 'ALL', logSearch: '',
       logPaused: false, pausedLogs: [], unreadLogs: 0, cmdkOpen: false, cmdkQuery: '', cmdkIdx: 0,
       srv: {
-        version: '2.2.3', running: false, is_admin: true, strategy: 'zapret_alt2',
+        version: '2.3.0', running: false, is_admin: true, strategy: 'zapret_alt2',
         active_profile_label: 'ALT2 · bad_seq · seqovl=681',
-        udp_enabled: true, quic_drop: true, game_mode: false,
+        udp_enabled: true, quic_drop: true, game_mode: false, game_udp_profile: 'all',
+        discord_fake_blob: 'ACTIVE_DISCORD_UDP.bin', discord_fake_blobs: ['ACTIVE_DISCORD_UDP.bin'], discord_endpoint: '',
+        tg_dc_probes: null, update_info: null,
         auto_pause_anticheat: true, ru_bypass_protect: true,
-        minimize_to_tray: true, autostart: false, tg_ws_enabled: true, tg_ws_worker: '',
+        minimize_to_tray: true, autostart: false, tg_ws_enabled: true, tg_ws_worker: '', tg_ws_allow_tcp_fallback: false,
         tg_proxy: { enabled: false, host: '127.0.0.1', port: 1445, connections: 0, ws_relayed: 0, tcp_fallback: 0 },
         system_proxy: { enabled: false, server: '', local_alive: null },
         diagnostics: null, diagnostics_running: false,
@@ -299,7 +301,7 @@
       if (ui.draftDomains === null) ui.draftDomains = (next.custom_domains || []).join(', ');
       if (ui.draftProcs === null) ui.draftProcs = (next.excluded_processes || []).join(', ');
       if (ui.draftWorker === null) ui.draftWorker = next.tg_ws_worker || '';
-      document.getElementById('app-version').textContent = `v${next.version || '2.2.3'}`;
+      document.getElementById('app-version').textContent = `v${next.version || '2.3.0'}`;
       renderTitlebarRight(); renderBanner(); renderNav(); renderFooter();
       const activeTag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
       if (ui.tab === 'logs' && !forceRender && document.getElementById('log-list-body')) {
@@ -381,12 +383,15 @@
           <div class="k-stat-cell"><div class="k-stat-val" data-live-tls>${active ? (s.stats?.tls || 0) : 0}</div><div class="k-stat-lbl">TCP-ОБРАБОТОК</div></div>
           <div class="k-stat-cell"><div class="k-stat-val" data-live-udp>${active ? (s.stats?.udp || 0) : 0}</div><div class="k-stat-lbl">UDP-ПАКЕТОВ</div></div>
         </section>
-        <section class="k-game-bar ${s.game_mode ? 'is-on' : ''}">
-          <div class="min-w-0">
-            <div class="k-row-title" style="color:${s.game_mode ? 'var(--ok-ink)' : 'var(--ink)'};">Игровой режим · Fortnite / UDP</div>
-            <div class="k-row-sub truncate">${s.game_mode ? 'Активен: Epic / Fortnite + UDP 7777–9999, 15000–15999, 27000–27200 (ACTIVE_GAME x12)' : 'Включает Fortnite, UDP-хендшейки матчей (ipset-all) и высокие TLS-порты'}</div>
+        <section class="k-game-bar ${s.game_mode ? 'is-on' : ''}" style="flex-direction:column;align-items:stretch;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+            <div class="min-w-0">
+              <div class="k-row-title" style="color:${s.game_mode ? 'var(--ok-ink)' : 'var(--ink)'};">Игровой режим · Fortnite / UDP</div>
+              <div class="k-row-sub truncate">${s.game_mode ? (s.game_udp_profile === 'fortnite' ? 'Активен: UDP 7777–9999, 15000–15999 (ACTIVE_GAME x12)' : s.game_udp_profile === 'source' ? 'Активен: UDP 27000–27200 (ACTIVE_GAME x12)' : 'Активен: UDP 7777–9999, 15000–15999, 27000–27200 (ACTIVE_GAME x12)') : 'Включает UDP-хендшейки матчей (ipset-all) и высокие TLS-порты'}</div>
+            </div>
+            ${renderSwitch('data-rule="game_mode"', s.game_mode)}
           </div>
-          ${renderSwitch('data-rule="game_mode"', s.game_mode)}
+          ${s.game_mode ? `<div style="display:flex;gap:4px;flex-wrap:wrap;" class="mono">${[['all','Все порты'],['fortnite','Fortnite'],['source','27000–27200']].map(([id,lbl]) => `<button type="button" data-game-prof="${id}" class="k-btn k-btn-sm fv tr ${(s.game_udp_profile||'all')===id?'k-btn-accent':''}">${lbl}</button>`).join('')}</div>` : ''}
         </section>
         <section class="k-sec">
           <div class="k-sec-head"><span class="k-sec-title">СТРАТЕГИЯ</span><button type="button" data-act="autotune" ${(auto || ac || noAdmin) ? 'disabled' : ''} class="k-btn k-btn-sm fv tr">${auto ? 'Подбор…' : 'Автоподбор'}</button></div>
@@ -417,7 +422,10 @@
           <div class="k-sec-head"><span class="k-sec-title">TELEGRAM DESKTOP (WSS-МОСТ)</span></div>
           <div style="padding:12px 18px;display:flex;flex-direction:column;gap:12px;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;"><div class="min-w-0"><div class="k-row-title">Встроенный WSS-мост</div><div class="k-row-sub">порт ${tg.port || 1445} — не конфликтует с tg-ws-proxy :1443</div></div>${renderSwitch('data-act="toggle-tg"', s.tg_ws_enabled)}</div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;"><div class="min-w-0"><div class="k-row-title">Прямой TCP-fallback</div><div class="k-row-sub">откат к прямому TCP на DC Telegram при сбое WSS</div></div>${renderSwitch('data-act="toggle-tg-fallback"', s.tg_ws_allow_tcp_fallback)}</div>
             <div style="padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--bg-paper);border:1px solid var(--rule);"><span class="mono tabular" style="font-size:11.5px;">SOCKS5  ${escapeHtml(tgAddr)}</span><div style="display:flex;gap:4px;" class="shrink-0"><button type="button" data-copy="${escapeHtml(tgAddr)}" class="k-btn k-btn-sm fv tr">Копировать</button><button type="button" data-act="open-tg" class="k-btn k-btn-sm k-btn-accent fv tr">Открыть в ТГ</button></div></div>
+            ${s.tg_ws_enabled && tg.enabled && (tg.connections || 0) === 0 ? `<div class="mono" style="font-size:10px;color:var(--ink-2);">Telegram ещё не подключался — проверьте SOCKS5 ${escapeHtml(tgAddr)}</div>` : ''}
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><button type="button" data-act="probe-tg-dcs" class="k-btn k-btn-sm fv tr">Проверить DC1–DC5</button>${Array.isArray(s.tg_dc_probes) ? s.tg_dc_probes.map(d => `<span class="k-chip mono" title="${escapeHtml(d.detail || '')}" style="background:${d.ok?'var(--ok-bg)':'var(--err-bg)'};color:${d.ok?'var(--ok-ink)':'var(--err-ink)'};">DC${d.dc}: ${d.ok ? d.latency_ms + 'мс' : '✗'}</span>`).join('') : ''}</div>
             <div class="k-grid-3 mono tabular" style="border-top:1px solid var(--rule);border-bottom:1px solid var(--rule);">
               <div style="padding:8px 8px 8px 0;border-right:1px solid var(--rule);"><div style="font-size:14px;font-weight:500;">${tg.connections || 0}</div><div style="font-size:9px;margin-top:2px;color:var(--ink-2);">ПОДКЛЮЧЕНИЙ</div></div>
               <div style="padding:8px;border-right:1px solid var(--rule);"><div style="font-size:14px;font-weight:500;">${tg.ws_relayed || 0}</div><div style="font-size:9px;margin-top:2px;color:var(--ink-2);">WSS-РЕЛЕЙ</div></div>
@@ -433,12 +441,17 @@
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><button type="button" data-act="check-worker" class="k-btn fv tr">Проверить и сохранить</button><button type="button" data-act="open-worker" class="k-btn fv tr">Безопасность Worker</button>${ui.workerNote ? `<span class="mono" style="font-size:10px;color:var(--ink-2);">${escapeHtml(ui.workerNote)}</span>` : ''}</div>
           </div>
         </section>
+        <section class="k-sec" style="padding:12px 18px;display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><span class="k-sec-title">DISCORD VOICE · ПРИМАНКА (.BIN)</span><span class="mono truncate" style="font-size:10px;color:var(--ink-2);">${escapeHtml(s.discord_endpoint || 'endpoint не зафиксирован')}</span></div>
+          <select id="discord-blob-select" class="k-input" style="height:30px;padding:0 8px;">${(s.discord_fake_blobs || ['ACTIVE_DISCORD_UDP.bin']).map(b => `<option value="${escapeHtml(b)}" ${b === (s.discord_fake_blob || 'ACTIVE_DISCORD_UDP.bin') ? 'selected' : ''}>${escapeHtml(b)}</option>`).join('')}</select>
+        </section>
         <section class="k-sec" style="padding:12px 18px;display:flex;align-items:center;justify-content:space-between;gap:12px;">
           <div class="min-w-0"><div class="k-sec-title">СИСТЕМНЫЙ ПРОКСИ WINDOWS</div><div class="mono tabular truncate" style="font-size:11px;margin-top:4px;color:${bad ? 'var(--err-ink)' : 'var(--ink)'};">${s.system_proxy?.enabled ? (bad ? `Не отвечает: ${escapeHtml(s.system_proxy.server)}` : `Активен: ${escapeHtml(s.system_proxy.server)}`) : 'Выключен'}</div></div>
           <button type="button" data-act="fix-proxy" ${s.system_proxy?.enabled ? '' : 'disabled'} class="k-btn fv tr shrink-0">Отключить</button>
         </section>
         <section style="padding:12px 18px;display:flex;flex-direction:column;gap:8px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><span class="k-sec-title">ЭКСПОРТ ДИАГНОСТИКИ</span><button type="button" data-act="export-diag" class="k-btn k-btn-sm fv tr">Экспорт отчёта</button></div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;"><span class="k-sec-title">ЭКСПОРТ И ОБНОВЛЕНИЯ</span><div style="display:flex;gap:6px;"><button type="button" data-act="check-updates" class="k-btn k-btn-sm fv tr">Обновления</button><button type="button" data-act="export-diag" class="k-btn k-btn-sm fv tr">Экспорт отчёта</button></div></div>
+          ${s.update_info ? `<div class="mono" style="font-size:10px;color:${s.update_info.has_update?'var(--accent)':'var(--ink-2)'};">${escapeHtml(s.update_info.message || '')}</div>` : ''}
           <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--ink-2);cursor:pointer;"><input type="checkbox" id="export-private-cb" ${ui.includePrivateExport ? 'checked' : ''} /><span>Включить приватные IP и личные домены (по умолчанию скрыты)</span></label>
         </section>`;
     }
@@ -572,6 +585,13 @@
         return;
       }
 
+      const gameProfBtn = target.closest('[data-game-prof]');
+      if (gameProfBtn) {
+        const r = await apiCall('set_game_udp_profile', gameProfBtn.dataset.gameProf);
+        if (r) applyServerState(r, { forceRender: true });
+        return;
+      }
+
       const copyBtn = target.closest('[data-copy]');
       if (copyBtn) { copyText(copyBtn.dataset.copy, `Скопировано: ${copyBtn.dataset.copy}`); return; }
 
@@ -616,6 +636,23 @@
       else if (act === 'toggle-tg') {
         const r = await apiCall('set_tg_ws_enabled', !ui.srv.tg_ws_enabled);
         if (r) applyServerState(r, { forceRender: true });
+      }
+      else if (act === 'toggle-tg-fallback') {
+        const r = await apiCall('set_tg_tcp_fallback', !ui.srv.tg_ws_allow_tcp_fallback);
+        if (r) applyServerState(r, { forceRender: true });
+      }
+      else if (act === 'probe-tg-dcs') {
+        showToast('Проверка Telegram DC1–DC5…');
+        const r = await apiCall('probe_tg_dcs');
+        if (r) applyServerState(r, { forceRender: true });
+      }
+      else if (act === 'check-updates') {
+        showToast('Проверка обновлений…');
+        const r = await apiCall('check_updates');
+        if (r) {
+          applyServerState(r, { forceRender: true });
+          if (r.update_info?.message) showToast(r.update_info.message);
+        }
       }
       else if (act === 'open-tg') {
         const r = await apiCall('open_telegram_proxy');
@@ -671,9 +708,12 @@
       else if (act === 'reset-log-filter') { ui.logFilter = 'ALL'; ui.logSearch = ''; renderViewport(); }
     });
 
-    document.getElementById('app-window').addEventListener('change', e => {
+    document.getElementById('app-window').addEventListener('change', async e => {
       if (e.target && e.target.id === 'export-private-cb') {
         ui.includePrivateExport = Boolean(e.target.checked);
+      } else if (e.target && e.target.id === 'discord-blob-select') {
+        const r = await apiCall('set_discord_fake_blob', e.target.value);
+        if (r) applyServerState(r, { forceRender: true });
       }
     });
 

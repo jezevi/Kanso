@@ -366,3 +366,74 @@ def build_diagnostic_export(
     lines.extend(["", "--- Recent Logs ---"])
     lines.extend(logs)
     return "\n".join(lines) + "\n"
+
+
+def _parse_version_tuple(raw: str) -> tuple[int, ...]:
+    nums = re.findall(r"\d+", str(raw or ""))
+    return tuple(int(x) for x in nums[:4]) if nums else (0,)
+
+
+def check_for_updates(
+    current_version: str,
+    *,
+    repo: str = "jezevi/Kanso",
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Check GitHub Releases latest tag against ``current_version`` (read-only HTTPS GET)."""
+    import json
+    import urllib.request
+
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"Kanso/{current_version}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read(256 * 1024).decode("utf-8", errors="replace")
+        data = json.loads(body)
+        tag = str(data.get("tag_name") or "").strip()
+        html_url = str(data.get("html_url") or f"https://github.com/{repo}/releases").strip()
+        if not html_url.startswith("https://github.com/"):
+            html_url = f"https://github.com/{repo}/releases"
+        latest_ver = tag.lstrip("vV")
+        has_update = _parse_version_tuple(latest_ver) > _parse_version_tuple(current_version)
+        asset_name = ""
+        asset_size = 0
+        asset_digest = ""
+        for asset in data.get("assets") or []:
+            if isinstance(asset, dict) and str(asset.get("name", "")).endswith(".zip"):
+                asset_name = str(asset.get("name", ""))
+                asset_size = int(asset.get("size") or 0)
+                asset_digest = str(asset.get("digest") or "")
+                break
+        return {
+            "ok": True,
+            "current": current_version,
+            "latest": latest_ver or tag,
+            "tag": tag,
+            "has_update": has_update,
+            "url": html_url,
+            "asset_name": asset_name,
+            "asset_size": asset_size,
+            "asset_digest": asset_digest,
+            "message": (
+                f"Доступна новая версия v{latest_ver}" if has_update else f"У вас актуальная версия (v{current_version})"
+            ),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "current": current_version,
+            "latest": "",
+            "tag": "",
+            "has_update": False,
+            "url": f"https://github.com/{repo}/releases",
+            "asset_name": "",
+            "asset_size": 0,
+            "asset_digest": "",
+            "message": f"Не удалось проверить обновления: {exc}",
+        }

@@ -14,7 +14,12 @@ from typing import Any
 from engine import BypassEngine
 import main as core_main
 from paths import ensure_writable_config, get_bundle_dir, get_ui_index, is_frozen
-from tray import WindowsTrayIcon, get_autostart_enabled, set_autostart_enabled
+from tray import (
+    WindowsTrayIcon,
+    get_autostart_enabled,
+    repair_autostart_if_stale,
+    set_autostart_enabled,
+)
 
 _SINGLE_INSTANCE_MUTEX = "Local\\KansoSingleInstance"
 _ERROR_ALREADY_EXISTS = 183
@@ -175,6 +180,8 @@ class DesktopBridge:
         self._exiting = False
         # Cache autostart state so 1-second UI polls NEVER spawn schtasks.exe!
         self._autostart_cached: bool = get_autostart_enabled() if check_autostart else False
+        if check_autostart and self._autostart_cached:
+            repair_autostart_if_stale(_build_launch_command(minimized=True))
 
     def attach(self, window: Any, tray: WindowsTrayIcon | None = None) -> None:
         self._window = window
@@ -206,6 +213,16 @@ class DesktopBridge:
 
     def set_game_mode(self, enabled: bool) -> dict[str, Any]:
         return self._enrich_state(self._engine.update_settings(game_mode=bool(enabled)))
+
+    def set_game_udp_profile(self, profile: str) -> dict[str, Any]:
+        return self._enrich_state(
+            self._engine.update_settings(game_udp_profile=str(profile))
+        )
+
+    def set_discord_fake_blob(self, blob_name: str) -> dict[str, Any]:
+        return self._enrich_state(
+            self._engine.update_settings(discord_fake_blob=str(blob_name))
+        )
 
     def set_services(self, services: dict[str, bool]) -> dict[str, Any]:
         return self._enrich_state(self._engine.update_settings(services=services))
@@ -261,6 +278,17 @@ class DesktopBridge:
 
     def test_tg_worker(self, raw_worker: str) -> dict[str, Any]:
         return self._enrich_state(self._engine.test_tg_worker(str(raw_worker or "")))
+
+    def set_tg_tcp_fallback(self, enabled: bool) -> dict[str, Any]:
+        return self._enrich_state(
+            self._engine.update_settings(tg_ws_allow_tcp_fallback=bool(enabled))
+        )
+
+    def probe_tg_dcs(self) -> dict[str, Any]:
+        return self._enrich_state(self._engine.probe_tg_dcs())
+
+    def check_updates(self) -> dict[str, Any]:
+        return self._enrich_state(self._engine.check_updates())
 
     def export_diagnostics(self, include_private: bool = False) -> dict[str, Any]:
         return self._engine.export_diagnostics(include_private=bool(include_private))

@@ -198,8 +198,8 @@ def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
         raise
 
 
-def get_network_key() -> str:
-    """Return a short identifier for the active Windows gateway/interface."""
+def _get_legacy_network_key() -> str:
+    """Return gateway#ifindex key for the active Windows IPv4 default route."""
     if sys.platform != "win32":
         return "default"
     try:
@@ -219,6 +219,65 @@ def get_network_key() -> str:
     except Exception:
         pass
     return "default"
+
+
+def _get_network_dns_ipv6_signature() -> str:
+    """Return a short hash of active DNS servers + IPv6 default-route availability (no SSID)."""
+    if sys.platform != "win32":
+        return ""
+    import hashlib
+    import winreg
+
+    dns_servers: set[str] = set()
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces",
+        ) as root_key:
+            idx = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(root_key, idx)
+                except OSError:
+                    break
+                idx += 1
+                try:
+                    with winreg.OpenKey(root_key, sub_name) as sub:
+                        for val_name in ("NameServer", "DhcpNameServer"):
+                            try:
+                                raw, _ = winreg.QueryValueEx(sub, val_name)
+                            except OSError:
+                                continue
+                            for tok in str(raw or "").replace(";", ",").replace(" ", ",").split(","):
+                                t = tok.strip()
+                                if t:
+                                    dns_servers.add(t)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    has_ipv6 = False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as s6:
+            s6.connect(("2001:4860:4860::8888", 53))
+            has_ipv6 = True
+    except OSError:
+        pass
+
+    if not dns_servers and not has_ipv6:
+        return ""
+    payload = f"v6={int(has_ipv6)}|dns={','.join(sorted(dns_servers))}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+
+
+def get_network_key() -> str:
+    """Return gateway#ifindex (with optional DNS/IPv6 fingerprint hash, never reading SSID)."""
+    base = _get_legacy_network_key()
+    if base == "default":
+        return base
+    sig = _get_network_dns_ipv6_signature()
+    return f"{base}@{sig}" if sig else base
 
 
 def default_tls_probe(host: str, port: int = 443, timeout: float = 2.2) -> tuple[bool, float]:
@@ -508,7 +567,12 @@ def update_saved_network_profile_patch(app_dir: Path, section: str, values: dict
         key = get_network_key()
         entry = data.get(key)
         if not isinstance(entry, dict):
-            return
+            legacy_key = _get_legacy_network_key()
+            if legacy_key != key and isinstance(data.get(legacy_key), dict):
+                key = legacy_key
+                entry = data[legacy_key]
+            else:
+                return
         patch = dict(entry.get("patch", {}))
         sec = dict(patch.get(section, {})) if isinstance(patch.get(section), dict) else {}
         sec.update(values)
@@ -553,7 +617,12 @@ def apply_saved_network_profile(config_path: Path) -> str | None:
         return None
     try:
         data = json.loads(prof_path.read_text(encoding="utf-8-sig"))
-        entry = data.get(get_network_key())
+        key = get_network_key()
+        entry = data.get(key)
+        if not isinstance(entry, dict):
+            legacy_key = _get_legacy_network_key()
+            if legacy_key != key:
+                entry = data.get(legacy_key)
         if not isinstance(entry, dict) or "strategy" not in entry:
             return None
         cand = CandidateProfile(
@@ -668,7 +737,7 @@ def download_rkn_registry(
     last_err = "Нет доступных зеркал"
     for url in urls:
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "OpenGate/1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "Kanso/2.3.0"})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 limit = 8 * 1024 * 1024
                 body = resp.read(limit + 1)
@@ -700,6 +769,13 @@ def download_rkn_registry(
                     Path(name).unlink(missing_ok=True)
                     raise
             try:
+                if out_file.is_file():
+                    import shutil
+
+                    try:
+                        shutil.copy2(out_file, out_file.with_name(out_file.name + ".bak"))
+                    except OSError:
+                        pass
                 os.replace(name, out_file)
             finally:
                 Path(name).unlink(missing_ok=True)

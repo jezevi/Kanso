@@ -391,6 +391,7 @@ class FlowTracker:
         self._hellos: OrderedDict[tuple[int, str, int], tuple[int, int, float, int]] = OrderedDict()
         # subnet -> [level, consecutive_fails_at_level, last_update, rotations, cooldown_until]
         self._subnet_levels: OrderedDict[str, list[float]] = OrderedDict()
+        self.last_discord_endpoint: str = ""
 
     def reset_network_state(self) -> None:
         """Clear flow/subnet/learned-IP caches on sleep/wake or network switch."""
@@ -400,6 +401,7 @@ class FlowTracker:
         self._learned_ips.clear()
         self._hellos.clear()
         self._subnet_levels.clear()
+        self.last_discord_endpoint = ""
 
     @staticmethod
     def subnet_key(addr: str) -> str:

@@ -158,6 +158,7 @@
   "autottl_delta": 2,
   "tg_ws_enabled": true,
   "tg_ws_worker": "",
+  "tg_ws_allow_tcp_fallback": false,
   "custom_domains": [],
   "excluded_processes": [
     "steam.exe",
@@ -229,7 +230,8 @@
       ]
     ],
     "game_repeats": 12,
-    "game_cutoff": 2
+    "game_cutoff": 2,
+    "discord_fake_blob": "ACTIVE_DISCORD_UDP.bin"
   },
   "process_cache_ttl_sec": 0.5,
   "log_level": "INFO",

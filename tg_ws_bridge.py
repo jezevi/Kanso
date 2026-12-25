@@ -380,12 +380,54 @@ def _set_nodelay(sock: socket.socket) -> None:
 
 
 _DC_WS_FALLBACK_IPS: dict[int, tuple[str, ...]] = {
-    1: ("149.154.175.205", "149.154.167.220"),
-    2: ("149.154.167.220", "149.154.175.205"),
-    3: ("149.154.175.205", "149.154.167.220"),
-    4: ("149.154.167.220", "149.154.175.205"),
-    5: ("91.108.56.130", "149.154.167.220", "149.154.175.205"),
+    1: ("149.154.175.205",),
+    2: ("149.154.167.220",),
+    3: ("149.154.175.205",),
+    4: ("149.154.167.220",),
+    5: ("91.108.56.130",),
 }
+
+
+def probe_telegram_dcs(timeout: float = 2.0) -> list[dict[str, Any]]:
+    """Probe direct WSS connectivity to Telegram DC1..DC5 using per-DC hosts and fallback IPs."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _probe_one(dc_id: int) -> dict[str, Any]:
+        hosts = candidate_ws_hosts(dc_id, is_media=False)[:2]
+        fb_ips = _DC_WS_FALLBACK_IPS.get(dc_id, ())
+        started = time.perf_counter()
+        last_err = ""
+        for host in hosts:
+            try:
+                ws = WebSocketClient.connect(
+                    host,
+                    timeout=timeout,
+                    fallback_ip=fb_ips if fb_ips else None,
+                )
+                ws.close()
+                ms = int((time.perf_counter() - started) * 1000)
+                return {
+                    "dc": dc_id,
+                    "host": host,
+                    "ok": True,
+                    "label": f"WSS {ms} мс",
+                    "detail": f"OK ({host})",
+                    "latency_ms": ms,
+                }
+            except Exception as exc:
+                last_err = str(exc)
+        ms = int((time.perf_counter() - started) * 1000)
+        return {
+            "dc": dc_id,
+            "host": hosts[0],
+            "ok": False,
+            "label": "недоступен",
+            "detail": last_err[:120] or "таймаут",
+            "latency_ms": ms,
+        }
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        return list(pool.map(_probe_one, (1, 2, 3, 4, 5)))
 
 
 def inspect_windows_system_proxy() -> dict[str, Any]:
@@ -781,6 +823,8 @@ class TelegramWsBridge:
         logger: logging.Logger | None = None,
         ws_connector: Callable[[int, bool], WebSocketClient] | None = None,
         worker_getter: Callable[[], str] | None = None,
+        allow_tcp_fallback: bool = False,
+        tcp_fallback_getter: Callable[[], bool] | None = None,
         max_clients: int = _MAX_CONCURRENT_CLIENTS,
     ) -> None:
         if host != "127.0.0.1":
@@ -792,6 +836,8 @@ class TelegramWsBridge:
         self._logger = logger or logging.getLogger("kanso_tg_ws")
         self._ws_connector = ws_connector
         self._worker_getter = worker_getter
+        self._allow_tcp_fallback = bool(allow_tcp_fallback)
+        self._tcp_fallback_getter = tcp_fallback_getter
 
         self._server_sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
@@ -807,8 +853,18 @@ class TelegramWsBridge:
         self._direct_ws_failed_until: float = 0.0
 
     def reset_network_state(self) -> None:
-        """Clear direct-WSS backoff timer on wake from sleep or network switch."""
+        """Clear direct-WSS backoff timer and re-arm system-proxy notice on wake/network switch."""
         self._direct_ws_failed_until = 0.0
+        with self._lock:
+            self._sys_proxy_checked = False
+
+    def _tcp_fallback_allowed(self) -> bool:
+        if self._tcp_fallback_getter is not None:
+            try:
+                return bool(self._tcp_fallback_getter())
+            except Exception:
+                return False
+        return self._allow_tcp_fallback
 
     @property
     def running(self) -> bool:
@@ -886,6 +942,7 @@ class TelegramWsBridge:
             )
         else:
             self._logger.info("Telegram WS-мост запущен: %s:%d", self.host, self.port)
+        self._log_system_proxy_notice_once()
         return self.port
 
     def stop(self) -> None:
@@ -1004,7 +1061,7 @@ class TelegramWsBridge:
         elif info["local_alive"] is True:
             self._logger.info(
                 "Обнаружен активный системный прокси Windows (%s): режим Telegram "
-                "«Использовать системные настройки прокси» направит трафик через него, а не через OpenGate (:%s).",
+                "«Использовать системные настройки прокси» направит трафик через него, а не через Kanso (:%s).",
                 info["server"],
                 self.port,
             )
@@ -1269,6 +1326,13 @@ class TelegramWsBridge:
                 try:
                     ws = self._connect_ws(dc_id, is_media)
                 except Exception as exc:
+                    if not self._tcp_fallback_allowed():
+                        self._logger.warning(
+                            "WSS DC%d недоступен (%s); прямой TCP-fallback отключён (tg_ws_allow_tcp_fallback=false)",
+                            dc_id,
+                            exc,
+                        )
+                        return
                     self._logger.info("WSS DC%d недоступен (%s), прямой TCP -> %s:%s", dc_id, exc, dst_addr, dst_port)
                 else:
                     with self._lock:
@@ -1276,6 +1340,14 @@ class TelegramWsBridge:
                     self._logger.info("Telegram WS-мост: подключен DC%d (media=%s)", dc_id, is_media)
                     self._pump_ws(client, ws, first_chunk, dc_id=dc_id, proto_tag=proto_tag)
                     return
+
+            if not self._tcp_fallback_allowed():
+                self._logger.warning(
+                    "Telegram прямой TCP %s:%s отклонён (tg_ws_allow_tcp_fallback=false)",
+                    dst_addr,
+                    dst_port,
+                )
+                return
 
             with self._lock:
                 self._tcp_fallback += 1

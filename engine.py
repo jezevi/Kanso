@@ -31,19 +31,61 @@ from autotune import (
 from autottl import AutoTTLTracker
 from diagnostics import (
     build_diagnostic_export,
+    check_for_updates,
     check_tg_worker,
     disable_windows_system_proxy,
     run_network_diagnostics,
 )
-from paths import get_lists_dir, resolve_safe_log_path
+from paths import get_bundle_dir, get_lists_dir, resolve_safe_log_path
 from sniffer import DomainMatcher, FlowTracker, IpCidrMatcher
 from tg_ws_bridge import (
     TelegramWsBridge,
     _normalize_worker_host,
     inspect_windows_system_proxy,
+    probe_telegram_dcs,
 )
 
-APP_VERSION = "2.2.3"
+
+def _load_app_version() -> str:
+    for candidate in (get_bundle_dir() / "VERSION", Path(__file__).resolve().parent / "VERSION"):
+        try:
+            if candidate.is_file():
+                val = candidate.read_text(encoding="utf-8-sig").strip()
+                if val:
+                    return val
+        except OSError:
+            continue
+    return "2.3.0"
+
+
+APP_VERSION = _load_app_version()
+
+GAME_UDP_PROFILES: dict[str, list[list[int]]] = {
+    "all": [[7777, 9999], [15000, 15999], [27000, 27200]],
+    "fortnite": [[7777, 9999], [15000, 15999]],
+    "source": [[27000, 27200]],
+}
+
+
+def _detect_game_udp_profile(udp_cfg: dict[str, Any]) -> str:
+    raw_ranges = udp_cfg.get("game_udp_port_ranges")
+    if isinstance(raw_ranges, list):
+        norm = [[int(r[0]), int(r[1])] for r in raw_ranges if isinstance(r, (list, tuple)) and len(r) == 2]
+        for key, preset in GAME_UDP_PROFILES.items():
+            if norm == preset:
+                return key
+    return "all"
+
+
+def _describe_discord_endpoint(endpoint: str) -> str:
+    if not endpoint:
+        return ""
+    host = endpoint.split(":", 1)[0]
+    if host.startswith("104.29."):
+        return f"Cloudflare ({endpoint})"
+    if host.startswith("35.217."):
+        return f"GCP ({endpoint})"
+    return endpoint
 
 SERVICE_DOMAINS: dict[str, tuple[str, ...]] = {
     "telegram": (
@@ -453,6 +495,7 @@ class BypassEngine:
             port=1445,
             logger=self._logger,
             worker_getter=self._get_tg_worker_from_config,
+            tcp_fallback_getter=self._get_tg_tcp_fallback_from_config,
         )
 
     @property
@@ -467,7 +510,11 @@ class BypassEngine:
         log_patterns: bool = False,
     ) -> _RuntimeSnapshot:
         is_real_divert = self._divert_factory is None
-        patterns = core_main.load_patterns(config.bin_dir, self._logger if log_patterns else None)
+        patterns = core_main.load_patterns(
+            config.bin_dir,
+            self._logger if log_patterns else None,
+            discord_fake_blob=config.udp_discord_fake_blob,
+        )
         tracker = core_main.ProcessTracker(
             process_names=config.target_processes,
             cache_ttl_sec=config.process_cache_ttl_sec,
@@ -533,6 +580,12 @@ class BypassEngine:
         except Exception:
             return ""
 
+    def _get_tg_tcp_fallback_from_config(self) -> bool:
+        try:
+            return bool(self._read_raw_config_ro().get("tg_ws_allow_tcp_fallback", False))
+        except Exception:
+            return False
+
     def _read_raw_config_ro(self) -> dict[str, Any]:
         """Return cached config dict without deep-copying (read-only callers only)."""
         try:
@@ -588,6 +641,7 @@ class BypassEngine:
             ("excluded_processes", list(core_main.DEFAULT_EXCLUDED_PROCESSES)),
             ("tg_ws_enabled", True),
             ("tg_ws_worker", ""),
+            ("tg_ws_allow_tcp_fallback", False),
             ("minimize_to_tray", True),
             ("autottl_delta", 2),
             ("game_mode", False),
@@ -701,6 +755,14 @@ class BypassEngine:
                 "udp_enabled": udp_enabled,
                 "quic_drop": quic_mode == "drop",
                 "game_mode": bool(raw.get("game_mode", False)),
+                "game_udp_profile": _detect_game_udp_profile(udp_cfg),
+                "discord_fake_blob": core_main._safe_bin_filename(str(udp_cfg.get("discord_fake_blob", "ACTIVE_DISCORD_UDP.bin"))),
+                "discord_fake_blobs": core_main.list_discord_fake_blobs(str(raw.get("bin_dir", "bin"))),
+                "discord_endpoint": _describe_discord_endpoint(
+                    self._flow_tracker.last_discord_endpoint if self._flow_tracker is not None else ""
+                ),
+                "tg_dc_probes": getattr(self, "_last_tg_dc_probes", None),
+                "update_info": getattr(self, "_last_update_info", None),
                 "domain_count": self._effective_domain_count(),
                 "stats": {
                     "tls": self._tls_bypassed,
@@ -721,6 +783,7 @@ class BypassEngine:
                 "tg_proxy": self._tg_bridge.stats(),
                 "tg_ws_enabled": bool(raw.get("tg_ws_enabled", True)),
                 "tg_ws_worker": _normalize_worker_host(str(raw.get("tg_ws_worker", "") or "")),
+                "tg_ws_allow_tcp_fallback": bool(raw.get("tg_ws_allow_tcp_fallback", False)),
                 "ru_bypass_protect": bool(raw.get("ru_bypass_protect", True)),
                 "custom_domains": list(raw.get("custom_domains", [])),
                 "excluded_processes": list(
@@ -778,12 +841,15 @@ class BypassEngine:
         udp_enabled: bool | None = None,
         quic_drop: bool | None = None,
         game_mode: bool | None = None,
+        game_udp_profile: str | None = None,
+        discord_fake_blob: str | None = None,
         auto_pause_anticheat: bool | None = None,
         ru_bypass_protect: bool | None = None,
         custom_domains: list[str] | tuple[str, ...] | None = None,
         excluded_processes: list[str] | tuple[str, ...] | None = None,
         tg_ws_enabled: bool | None = None,
         tg_ws_worker: str | None = None,
+        tg_ws_allow_tcp_fallback: bool | None = None,
         minimize_to_tray: bool | None = None,
     ) -> dict[str, Any]:
         """Persist UI setting changes to config.json and hot-restart if running."""
@@ -866,6 +932,8 @@ class BypassEngine:
             if tg_ws_worker is not None:
                 raw["tg_ws_worker"] = _normalize_worker_host(tg_ws_worker)
                 self._tg_bridge.reset_network_state()
+            if tg_ws_allow_tcp_fallback is not None:
+                raw["tg_ws_allow_tcp_fallback"] = bool(tg_ws_allow_tcp_fallback)
 
             if game_mode is not None:
                 gm = bool(game_mode)
@@ -874,6 +942,20 @@ class BypassEngine:
                     udp_cfg = dict(raw.get("udp", {}))
                     udp_cfg["enabled"] = True
                     raw["udp"] = udp_cfg
+
+            if game_udp_profile is not None:
+                prof_key = str(game_udp_profile).strip().lower()
+                if prof_key not in GAME_UDP_PROFILES:
+                    raise ValueError(f"Invalid game_udp_profile: {prof_key}")
+                udp_cfg = dict(raw.get("udp", {}))
+                udp_cfg["game_udp_port_ranges"] = [list(r) for r in GAME_UDP_PROFILES[prof_key]]
+                raw["udp"] = udp_cfg
+
+            if discord_fake_blob is not None:
+                safe_blob = core_main._safe_bin_filename(discord_fake_blob)
+                udp_cfg = dict(raw.get("udp", {}))
+                udp_cfg["discord_fake_blob"] = safe_blob
+                raw["udp"] = udp_cfg
 
             if minimize_to_tray is not None:
                 raw["minimize_to_tray"] = bool(minimize_to_tray)
@@ -1476,10 +1558,10 @@ class BypassEngine:
         return self.get_state()
 
     def test_tg_worker(self, worker_host: str) -> dict[str, Any]:
-        """Save (or clear) Cloudflare Worker host and verify /apiws reachability if non-empty."""
+        """Verify Cloudflare Worker /apiws reachability before saving; empty string clears."""
         clean = _normalize_worker_host(worker_host)
-        self.update_settings(tg_ws_worker=clean)
         if not clean:
+            self.update_settings(tg_ws_worker="")
             with self._lock:
                 self._last_autotune = "Cloudflare Worker очищен"
             st = self.get_state()
@@ -1488,16 +1570,40 @@ class BypassEngine:
             return st
 
         ok, msg = check_tg_worker(clean)
+        if ok:
+            self.update_settings(tg_ws_worker=clean)
         with self._lock:
             self._last_autotune = msg
             if ok:
                 self._logger.info(msg)
             else:
-                self._logger.warning(msg)
+                self._logger.warning("%s (прежнее значение сохранено)", msg)
         st = self.get_state()
         st["worker_message"] = msg
         st["worker_ok"] = ok
         return st
+
+    def probe_tg_dcs(self) -> dict[str, Any]:
+        """Probe direct WSS reachability to Telegram DC1..DC5."""
+        results = probe_telegram_dcs(timeout=2.0)
+        with self._lock:
+            self._last_tg_dc_probes = results
+            ok_dcs = [str(r["dc"]) for r in results if r.get("ok")]
+            msg = (
+                f"TG DC доступны напрямую: DC{', DC'.join(ok_dcs)}"
+                if ok_dcs
+                else "Прямой WSS к DC1–DC5 недоступен — нужен Worker"
+            )
+            self._last_autotune = msg
+        return self.get_state()
+
+    def check_updates(self) -> dict[str, Any]:
+        """Check GitHub Releases for a newer Kanso version (read-only)."""
+        info = check_for_updates(APP_VERSION)
+        with self._lock:
+            self._last_update_info = info
+            self._last_autotune = str(info.get("message", ""))
+        return self.get_state()
 
     def open_telegram_proxy(self, *, launch_uri: bool = True) -> dict[str, Any]:
         """Ensure local Telegram WSS bridge is running and trigger tg://socks URI (unprivileged)."""

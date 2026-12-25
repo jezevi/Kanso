@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('ui', 'ui'), ('lists', 'lists'), ('config.json', '.'), ('bin', 'bin')]
+datas = [('ui', 'ui'), ('lists', 'lists'), ('config.json', '.'), ('VERSION', '.'), ('bin', 'bin')]
 binaries = []
 hiddenimports = []
 

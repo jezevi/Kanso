@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 from typing import Callable
 
 AUTOSTART_TASK_NAME = "KansoAutoStart"
@@ -124,6 +125,50 @@ def get_autostart_enabled() -> bool:
         return proc.returncode == 0
     except Exception:
         return False
+
+
+def _extract_task_executable(xml_text: str) -> str:
+    """Extract <Exec><Command> path from a Task Scheduler XML export."""
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring(xml_text)
+    for elem in root.iter():
+        tag = elem.tag.split("}", 1)[-1]
+        if tag == "Command" and elem.text:
+            return elem.text.strip().strip('"')
+    return ""
+
+
+def repair_autostart_if_stale(target_cmd: str) -> tuple[bool, str]:
+    """Rewrite KansoAutoStart task only when its recorded executable path no longer exists."""
+    if sys.platform != "win32":
+        return False, ""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            [_scheduler_path(), "/Query", "/TN", AUTOSTART_TASK_NAME, "/XML"],
+            capture_output=True,
+            creationflags=flags,
+            timeout=3,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return False, ""
+        raw_xml = proc.stdout
+        if isinstance(raw_xml, bytes):
+            if raw_xml.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw_xml[:100]:
+                xml_text = raw_xml.decode("utf-16", errors="replace")
+            else:
+                xml_text = raw_xml.decode("utf-8", errors="replace")
+        else:
+            xml_text = str(raw_xml)
+        recorded_exe = _extract_task_executable(xml_text)
+        if not recorded_exe:
+            return False, ""
+        if Path(recorded_exe).exists():
+            return False, ""
+        return set_autostart_enabled(True, target_cmd)
+    except Exception:
+        return False, ""
 
 
 def set_autostart_enabled(enabled: bool, target_cmd: str) -> tuple[bool, str]:
@@ -304,6 +349,7 @@ class WindowsTrayIcon:
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
         self._stopped = False
+        self._last_resume_ts: float = 0.0
         self._nid: Any = None
         self._wndproc_ref: Any = None
 
@@ -413,7 +459,10 @@ class WindowsTrayIcon:
                     return 0
             elif msg == _WM_POWERBROADCAST:
                 if wparam in (_PBT_APMRESUMESUSPEND, _PBT_APMRESUMEAUTOMATIC) and self._on_resume:
-                    threading.Thread(target=self._on_resume, daemon=True).start()
+                    now = time.monotonic()
+                    if now - self._last_resume_ts >= 2.0:
+                        self._last_resume_ts = now
+                        threading.Thread(target=self._on_resume, daemon=True).start()
                 return 1
             elif msg == _WM_QUERYENDSESSION:
                 return 1
